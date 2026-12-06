@@ -51,6 +51,7 @@
 //! 索引只有几百 KB。数据本身全在磁盘上。
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,6 +91,16 @@ struct DiskIndex {
 
 const INDEX_FORMAT: u32 = 1;
 
+/// 每新增多少块就主动把索引落盘一次。
+///
+/// 索引只在 `Drop` 里落盘是不够的：任务管理器结束进程、断电、崩溃时
+/// `Drop` 不会执行，索引就全丢了——磁盘上几百个块全部变成孤儿，
+/// 下次启动只能重新下载。实测线上就出现过「索引 8 条 vs 磁盘 322 个块」。
+///
+/// 64 块（4 MiB 块时约 256 MiB）的代价是一次几十 KB 的 JSON 写入，
+/// 可以接受。
+const FLUSH_EVERY_WRITES: u32 = 64;
+
 /// 内存索引。
 #[derive(Debug, Default)]
 struct Index {
@@ -98,6 +109,9 @@ struct Index {
     tick: u64,
     /// 有改动需要落盘。
     dirty: bool,
+    /// 自上次落盘以来新增/变更了多少块。超过阈值就主动落盘一次，
+    /// 避免进程被强杀时索引全丢、缓存块全变孤儿。
+    writes_since_flush: u32,
 }
 
 impl Index {
@@ -239,7 +253,7 @@ pub struct ReadCache {
     blocks_dir: PathBuf,
     cfg: CacheConfig,
     source: Arc<dyn DataSource>,
-    index: Mutex<Index>,
+    index: Arc<Mutex<Index>>,
     pub stats: Arc<CacheStats>,
     read_state: Mutex<HashMap<String, ReadState>>,
     /// 已在队列里、还没完成的块，避免重复投递。
@@ -249,6 +263,8 @@ pub struct ReadCache {
     pending: Arc<Mutex<HashSet<BlockId>>>,
     /// 已经为哪些「当前文件」投递过下一集预取，避免每读一次都投一次。
     next_episode_fired: Mutex<HashSet<String>>,
+    /// 已经为哪些路径投递过「点播列表」预取，避免每轮轮询都重复投递。
+    playlist_fired: Mutex<HashSet<String>>,
     /// 服务端不支持 Range 时置位，之后不再反复尝试。
     no_range: AtomicBool,
     /// 已警告过「不支持 Range」，避免刷屏。
@@ -278,6 +294,7 @@ impl ReadCache {
         let _ = std::fs::remove_file(&probe);
 
         let index = Self::load_index(cache_dir);
+        Self::sweep_orphans(&blocks_dir, &index);
 
         let (tx, rx) = bounded::<Job>(256);
         let stop = Arc::new(AtomicBool::new(false));
@@ -287,11 +304,12 @@ impl ReadCache {
             blocks_dir,
             cfg,
             source,
-            index: Mutex::new(index),
+            index: Arc::new(Mutex::new(index)),
             stats: Arc::new(CacheStats::default()),
             read_state: Mutex::new(HashMap::new()),
             pending: Arc::new(Mutex::new(HashSet::new())),
             next_episode_fired: Mutex::new(HashSet::new()),
+            playlist_fired: Mutex::new(HashSet::new()),
             no_range: AtomicBool::new(false),
             no_range_warned: AtomicBool::new(false),
             job_tx: Some(tx),
@@ -345,15 +363,46 @@ impl ReadCache {
                 break;
             }
 
-            let data = self.get_block(path, version, bi, block_len)?;
+            let within = cur.saturating_sub(block_start);
+            let want = ((end - cur) as usize).min(block_len.saturating_sub(within) as usize);
+            if want == 0 {
+                break;
+            }
 
-            let within = (cur - block_start) as usize;
-            let avail = data.len().saturating_sub(within);
+            let id = BlockId {
+                path: path.to_string(),
+                version: version.to_string(),
+                index: bi,
+            };
+
+            // 1. 命中：只从磁盘读**需要的那个片段**。
+            //    原来这里走 get_block → load_block → std::fs::read 整块，
+            //    播放器每次 64 KB 的读都要搬运 16 MiB，固定开销约 6 ms。
+            if let Some(part) = self.load_block_range(&id, block_len, within, want) {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .bytes_from_cache
+                    .fetch_add(part.len() as u64, Ordering::Relaxed);
+                out.extend_from_slice(&part);
+                cur += part.len() as u64;
+
+                if cur >= end {
+                    break;
+                }
+                continue;
+            }
+
+            // 2. 未命中：整块从远端拉 + 存盘，再切出需要的片段。
+            //    整块拉取是必须的——缓存要按块存，不能只存半个块。
+            self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            let data = self.fetch_block(path, &id, bi, block_len)?;
+
+            let avail = data.len().saturating_sub(within as usize);
             let take = avail.min((end - cur) as usize);
             if take == 0 {
                 break;
             }
-            out.extend_from_slice(&data[within..within + take]);
+            out.extend_from_slice(&data[within as usize..within as usize + take]);
             cur += take as u64;
 
             if cur >= end {
@@ -365,32 +414,18 @@ impl ReadCache {
         Ok(out)
     }
 
-    /// 取一块（先查缓存，未命中则拉取）。
-    fn get_block(
+    /// 从远端拉取一块并存进缓存（不做命中判断）。
+    ///
+    /// 拆出来是为了让 `read()` 的按需偏移读路径能复用同一套拉取逻辑：
+    /// 命中时只读磁盘上的一个片段，未命中时才整块拉取。
+    fn fetch_block(
         &self,
         path: &str,
-        version: &str,
+        id: &BlockId,
         bi: u64,
         block_len: u64,
     ) -> Result<Vec<u8>, DavError> {
-        let id = BlockId {
-            path: path.to_string(),
-            version: version.to_string(),
-            index: bi,
-        };
-
-        // 1. 命中？
-        if let Some(data) = self.load_block(&id, block_len) {
-            self.stats.hits.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .bytes_from_cache
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            return Ok(data);
-        }
-
-        self.stats.misses.fetch_add(1, Ordering::Relaxed);
-
-        // 2. 从远端拉
+        // 从远端拉
         let bs = self.cfg.block_size as u64;
         let start = bi * bs;
 
@@ -455,8 +490,8 @@ impl ReadCache {
             }
         };
 
-        // 3. 存进缓存（存之前先淘汰腾空间）
-        self.store_block(&id, &data);
+        // 存进缓存（存之前先淘汰腾空间）
+        self.store_block(id, &data);
         Ok(data)
     }
 
@@ -533,17 +568,35 @@ impl ReadCache {
     // 块存取
     // -----------------------------------------------------------------
 
-    /// 从磁盘加载一块。命中返回 `Some`。
+    /// 从磁盘加载一块里的**一个片段**。命中返回 `Some`。
     ///
-    /// 先在锁内查索引、克隆文件名，再放锁读文件——
-    /// 否则读 4 MiB 期间会一直占着锁，把其他线程全堵住。
-    fn load_block(&self, id: &BlockId, expect_len: u64) -> Option<Vec<u8>> {
+    /// 不做整块 `std::fs::read`，而是
+    /// `open` → `seek(within)` → `read_exact(take)`，只搬运调用方
+    /// 真正要的那一段。
+    ///
+    /// 为什么需要它：播放器（mpv）是小块高频读者，实测每次读只有
+    /// 64 KB 量级。整块读（16 MiB）会让**每次读请求都有约 6 ms 的
+    /// 固定开销**——耗时几乎不随读取量变化，播放就变成「几秒卡一下」。
+    /// 改成按需偏移读后，这个固定开销降到亚毫秒。
+    ///
+    /// 失败语义：索引缺失、大小不符、文件损坏一律返回 `None`
+    /// （调用方按未命中处理），并顺手清掉脏索引。
+    /// 锁只在查索引时持有，读文件期间不占锁。
+    fn load_block_range(
+        &self,
+        id: &BlockId,
+        expect_len: u64,
+        within: u64,
+        take: usize,
+    ) -> Option<Vec<u8>> {
+        if take == 0 || within.saturating_add(take as u64) > expect_len {
+            return None;
+        }
+
         let file = {
             let mut idx = self.index.lock();
             let size = idx.touch(id)?;
             if size != expect_len {
-                // 大小对不上说明索引陈旧（比如文件被换过）。
-                // 当作未命中，顺手清掉这条索引。
                 tracing::debug!(
                     "块大小不符（索引 {} vs 期望 {}），丢弃 {}#{}",
                     size,
@@ -558,25 +611,45 @@ impl ReadCache {
         };
 
         let path = self.block_path(&file);
-        match std::fs::read(&path) {
-            Ok(data) => {
-                if data.len() as u64 == expect_len {
-                    Some(data)
-                } else {
-                    // 磁盘上的文件被截断/损坏
-                    tracing::warn!("缓存块文件长度异常，丢弃：{}", path.display());
-                    self.index.lock().remove(id);
-                    let _ = std::fs::remove_file(&path);
-                    None
-                }
-            }
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) => {
                 // 文件被外部删掉了，索引也清掉
-                tracing::debug!("缓存块文件读取失败（{e}），丢弃 {}", id.path);
+                tracing::debug!("缓存块文件打开失败（{e}），丢弃 {}", id.path);
                 self.index.lock().remove(id);
-                None
+                return None;
             }
+        };
+
+        // 校验磁盘上的实际长度，防止文件被截断后读到垃圾数据。
+        // 这一步必须做——原来整块读靠 `data.len() == expect_len` 兜底，
+        // 现在只读片段，不校验就发现不了截断。
+        let actual = match f.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                tracing::debug!("缓存块文件元数据读取失败（{e}），丢弃 {}", id.path);
+                self.index.lock().remove(id);
+                return None;
+            }
+        };
+        if actual != expect_len {
+            tracing::warn!("缓存块文件长度异常，丢弃：{}", path.display());
+            self.index.lock().remove(id);
+            let _ = std::fs::remove_file(&path);
+            return None;
         }
+
+        if f.seek(SeekFrom::Start(within)).is_err() {
+            return None;
+        }
+        let mut buf = vec![0u8; take];
+        if f.read_exact(&mut buf).is_err() {
+            tracing::warn!("缓存块文件片段读取失败，丢弃：{}", path.display());
+            self.index.lock().remove(id);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(buf)
     }
 
     /// 存一块到磁盘并登记索引。
@@ -589,97 +662,37 @@ impl ReadCache {
             return;
         }
 
-        let file = block_file_name(id);
-        let path = self.block_path(&file);
-
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!("创建缓存子目录失败：{e}");
-                return;
-            }
-        }
-
-        // 先写临时文件再改名：避免写到一半进程被杀，留下半截块被当成有效数据。
-        //
-        // ## 临时文件名必须唯一
-        //
-        // 预取是多线程的（实测并发 4×8 MiB 可达 15.69 MiB/s）。
-        // 若临时名固定为 `blk.tmp`，同一目录下两个线程会互相覆盖对方的临时文件，
-        // 改名时源文件已被别的线程移走 → rename 失败。
-        // 加上线程 id + 递增序号保证唯一。
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tid = std::thread::current().id();
-        let tmp = path.with_extension(format!("blk.{:?}.{seq}.tmp", tid));
-
-        if let Err(e) = std::fs::write(&tmp, data) {
-            tracing::warn!("写入缓存块失败：{e}");
+        let Some(file) = write_block_file(&self.blocks_dir, id, data) else {
             return;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
-            }
-            if let Err(e2) = std::fs::rename(&tmp, &path) {
-                tracing::warn!("缓存块改名失败：{e2}（首次错误 {e}）");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-        }
+        };
 
-        let mut idx = self.index.lock();
-        idx.insert(
-            id.clone(),
-            BlockMeta {
-                file,
-                size: data.len() as u64,
-                // last_access 由 Index::insert 统一盖章，这里给占位值
-                last_access: 0,
-            },
-        );
-        let need = idx.total_bytes;
-        let limit = self.cfg.max_bytes;
-        if need > limit {
-            self.evict_locked(&mut idx, need - limit);
-        }
-    }
-
-    /// LRU 淘汰，直到腾出 `need` 字节。调用方必须持有索引写锁。
-    fn evict_locked(&self, idx: &mut Index, need: u64) {
-        // 按最后访问时间升序排，最久没用的先走
-        let mut order: Vec<(BlockId, u64)> = idx
-            .blocks
-            .iter()
-            .map(|(k, m)| (k.clone(), m.last_access))
-            .collect();
-        order.sort_by_key(|(_, t)| *t);
-
-        let mut freed = 0u64;
-        for (id, _) in order {
-            if freed >= need {
-                break;
-            }
-            if let Some(meta) = idx.remove(&id) {
-                let path = self.block_path(&meta.file);
-                let _ = std::fs::remove_file(&path);
-                freed += meta.size;
-                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        if freed < need {
-            tracing::warn!(
-                "缓存淘汰未能腾出足够空间（需 {}，释放 {}），可能是外部文件占用",
-                need,
-                freed
+        let should_flush = {
+            let mut idx = self.index.lock();
+            idx.insert(
+                id.clone(),
+                BlockMeta {
+                    file,
+                    size: data.len() as u64,
+                    // last_access 由 Index::insert 统一盖章，这里给占位值
+                    last_access: 0,
+                },
             );
+            let over = idx.total_bytes.saturating_sub(self.cfg.max_bytes);
+            if over > 0 {
+                evict_blocks(&self.blocks_dir, &self.stats, &mut idx, over);
+            }
+            idx.writes_since_flush += 1;
+            idx.writes_since_flush >= FLUSH_EVERY_WRITES
+        };
+
+        // 定期落盘：只在 Drop 里落盘的话，进程被强杀就丢光索引
+        if should_flush {
+            self.flush_index();
         }
     }
 
     fn block_path(&self, file: &str) -> PathBuf {
-        // 按前 2 个十六进制字符分桶，避免单目录几万个文件拖慢目录枚举
-        let shard = &file[..2.min(file.len())];
-        self.blocks_dir.join(shard).join(file)
+        block_path_in(&self.blocks_dir, file)
     }
 
     // -----------------------------------------------------------------
@@ -783,10 +796,12 @@ impl ReadCache {
     fn spawn_worker(&self, rx: Receiver<Job>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         // 线程需要的字段都 clone 一份，避免与引擎主结构共享 `&self`
         let dir = self.blocks_dir.clone();
+        let cache_dir = self.dir.clone();
         let cfg = self.cfg.clone();
         let source = self.source.clone();
         let stats = self.stats.clone();
         let pending = self.pending.clone();
+        let index = self.index.clone();
 
         // 并行预取线程数。
         //
@@ -806,11 +821,13 @@ impl ReadCache {
             .name("wdm-prefetch".into())
             .spawn(move || {
                 let ctx = WorkerCtx {
+                    dir: cache_dir,
                     blocks_dir: dir,
                     cfg,
                     source,
                     stats,
                     pending,
+                    index,
                     stop,
                 };
 
@@ -916,47 +933,13 @@ impl ReadCache {
         }
         self.read_state.lock().clear();
         self.next_episode_fired.lock().clear();
+        self.playlist_fired.lock().clear();
         self.pending.lock().clear();
     }
 
     /// 把索引落盘。退出前应调用，否则重启后缓存块会变成孤儿文件。
     pub fn flush_index(&self) {
-        let snapshot = {
-            let mut idx = self.index.lock();
-            if !idx.dirty {
-                return;
-            }
-            idx.dirty = false;
-            DiskIndex {
-                version: INDEX_FORMAT,
-                blocks: idx
-                    .blocks
-                    .iter()
-                    .map(|(k, m)| (k.clone(), m.clone()))
-                    .collect(),
-            }
-        };
-
-        let json = match serde_json::to_string(&snapshot) {
-            Ok(j) => j,
-            Err(e) => {
-                tracing::warn!("索引序列化失败：{e}");
-                return;
-            }
-        };
-
-        let path = self.dir.join("index.json");
-        let tmp = path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
-            tracing::warn!("索引写入失败：{e}");
-            return;
-        }
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            tracing::warn!("索引改名失败：{e}");
-        }
+        flush_index_to(&self.dir, &self.index);
     }
 
     fn load_index(dir: &Path) -> Index {
@@ -996,6 +979,99 @@ impl ReadCache {
         idx
     }
 
+    /// 清理索引外的孤儿块文件。
+    ///
+    /// ## 孤儿是怎么来的
+    ///
+    /// - 进程被强杀，索引还没落盘；
+    /// - 旧版本 bug：预取写盘后不登记索引（已修，见 `prefetch_blocks`）；
+    /// - 写到一半的临时文件（`*.tmp`）。
+    ///
+    /// 这些文件读路径**永远命中不了**（命中按索引查），却白占空间，
+    /// 还让缓存目录可以无限膨胀——实测线上积了 322 个块、约 5 GB，
+    /// 而索引里只有 8 条。
+    ///
+    /// ## 只删什么
+    ///
+    /// 只删 `blocks/` 下、以 `.blk` 或 `.tmp` 结尾、且不在索引里的文件。
+    /// 不递归删除目录，不动索引里的任何块。
+    ///
+    /// ## 为什么还要看修改时间
+    ///
+    /// 「不在索引里」有两种可能：真的垃圾，或者**另一个实例正在写**
+    /// （块先落盘、索引后登记，中间有个窗口）。
+    /// 如果无条件删，同时跑两个实例时后启动的那个会把先启动那个刚写好的块删掉——
+    /// 实测在并行测试里偶发复现过一次。
+    ///
+    /// 所以只删修改时间超过 10 分钟的文件。线上积压的孤儿都是小时级的，
+    /// 照样能清干净；正在写入的块一定不会被误删。
+    /// 拿不到修改时间时**不删**（宁可留着垃圾，也不能删掉有效数据）。
+    fn sweep_orphans(blocks_dir: &Path, index: &Index) {
+        const MIN_AGE: Duration = Duration::from_secs(600);
+
+        let keep: HashSet<String> = index.blocks.values().map(|m| m.file.clone()).collect();
+        let now = std::time::SystemTime::now();
+
+        let Ok(shards) = std::fs::read_dir(blocks_dir) else {
+            return;
+        };
+
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+
+        for shard in shards.flatten() {
+            if !shard.path().is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+
+                let is_tmp = name.ends_with(".tmp");
+                let is_blk = name.ends_with(".blk");
+                if !is_tmp && !is_blk {
+                    continue;
+                }
+                // 索引里的块一律不动
+                if is_blk && keep.contains(&name) {
+                    continue;
+                }
+
+                let Ok(meta) = f.metadata() else {
+                    continue;
+                };
+                let old_enough = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= MIN_AGE);
+                if !old_enough {
+                    continue;
+                }
+
+                let size = meta.len();
+                match std::fs::remove_file(f.path()) {
+                    Ok(()) => {
+                        removed += 1;
+                        freed += size;
+                    }
+                    Err(e) => {
+                        tracing::debug!("清理孤儿块 {} 失败：{e}", f.path().display());
+                    }
+                }
+            }
+        }
+
+        if removed > 0 {
+            tracing::info!(
+                "清理了 {removed} 个索引外的孤儿缓存块，释放 {} MiB",
+                freed / (1024 * 1024)
+            );
+        }
+    }
+
     /// 预取线程是否已停止。
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
@@ -1020,6 +1096,75 @@ impl ReadCache {
     pub fn pending_jobs(&self) -> usize {
         self.job_tx.as_ref().map(|tx| tx.len()).unwrap_or(0)
     }
+
+    /// 按点播列表预取一个文件。
+    ///
+    /// 与 [`Self::prefetch_whole_file`] 的区别有两点：
+    ///
+    /// 1. **自己 stat**。点播列表只给路径（有时连大小都没有），
+    ///    版本标识必须自己问远端要——版本错了预取下来的块全部作废。
+    /// 2. **去重**。轮询是每几秒一次，不去重的话同一个文件会被反复投递，
+    ///    队列被同一个任务塞满，真正需要的反而挤不进去。
+    ///
+    /// `known_size` 只是提示；与 stat 结果不一致时以 stat 为准。
+    pub fn prefetch_playlist_file(&self, path: &str, known_size: u64, reason: &str) {
+        if path.is_empty() {
+            return;
+        }
+        // 去重：同一路径只投一次。块被淘汰后由读路径重新拉，不靠这里重投。
+        {
+            let mut fired = self.playlist_fired.lock();
+            if !fired.insert(path.to_string()) {
+                return;
+            }
+        }
+
+        let entry = match self.source.stat(path) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                tracing::debug!("点播预取：{path} 在远端不存在");
+                self.playlist_fired.lock().remove(path);
+                return;
+            }
+            Err(e) => {
+                // stat 失败可能是临时的，下一轮允许重试
+                tracing::debug!("点播预取：stat {path} 失败：{e}");
+                self.playlist_fired.lock().remove(path);
+                return;
+            }
+        };
+        if entry.is_dir || entry.size == 0 {
+            self.playlist_fired.lock().remove(path);
+            return;
+        }
+        if entry.size > self.cfg.prefetch_max_file_bytes {
+            tracing::info!(
+                "点播预取：{} 有 {} MiB，超过上限 {} MiB，跳过",
+                path,
+                entry.size / (1024 * 1024),
+                self.cfg.prefetch_max_file_bytes / (1024 * 1024)
+            );
+            return;
+        }
+        let version = version_of(&entry);
+        if version.is_empty() {
+            tracing::debug!("点播预取：{path} 拿不到版本标识，跳过");
+            self.playlist_fired.lock().remove(path);
+            return;
+        }
+        let _ = known_size;
+
+        tracing::info!(
+            "点播预取（{reason}）：{}（{} MiB）",
+            path,
+            entry.size / (1024 * 1024)
+        );
+        self.enqueue(Job::WholeFile {
+            path: path.to_string(),
+            version,
+            file_size: entry.size,
+        });
+    }
 }
 
 impl Drop for ReadCache {
@@ -1036,10 +1181,17 @@ impl Drop for ReadCache {
 
 /// 预取线程的上下文。
 struct WorkerCtx {
+    /// 缓存根目录（落盘索引要用）。
+    dir: PathBuf,
     blocks_dir: PathBuf,
     cfg: CacheConfig,
     source: Arc<dyn DataSource>,
     stats: Arc<CacheStats>,
+    /// 与主线程**共享**的索引。
+    ///
+    /// 预取下来的块必须登记进索引，否则读路径命中不了——
+    /// 旧版就是漏了这一步，导致预取完全无效且留下大量孤儿文件。
+    index: Arc<Mutex<Index>>,
     /// 与主线程共享的「已在队列里」集合，预取完一块就移除，
     /// 这样后续的顺序读能重新投递同一块（万一它被淘汰了）。
     pending: Arc<Mutex<HashSet<BlockId>>>,
@@ -1047,6 +1199,39 @@ struct WorkerCtx {
 }
 
 impl WorkerCtx {
+    /// 写块并登记索引（与 `ReadCache::store_block` 同一套逻辑）。
+    fn store_block(&self, id: &BlockId, data: &[u8]) {
+        if data.is_empty() || data.len() as u64 > self.cfg.max_bytes {
+            return;
+        }
+        let Some(file) = write_block_file(&self.blocks_dir, id, data) else {
+            return;
+        };
+        let should_flush = {
+            let mut idx = self.index.lock();
+            idx.insert(
+                id.clone(),
+                BlockMeta {
+                    file,
+                    size: data.len() as u64,
+                    last_access: 0,
+                },
+            );
+            let over = idx.total_bytes.saturating_sub(self.cfg.max_bytes);
+            if over > 0 {
+                evict_blocks(&self.blocks_dir, &self.stats, &mut idx, over);
+            }
+            idx.writes_since_flush += 1;
+            idx.writes_since_flush >= FLUSH_EVERY_WRITES
+        };
+
+        // 预取是缓存块的主要来源，必须也能定期落盘，
+        // 否则预取期间进程被强杀照样丢索引。
+        if should_flush {
+            flush_index_to(&self.dir, &self.index);
+        }
+    }
+
     fn recv(&self, rx: &Receiver<Job>) -> Result<Job, crossbeam_channel::RecvError> {
         rx.recv()
     }
@@ -1175,15 +1360,19 @@ impl WorkerCtx {
                 continue;
             }
 
-            let file = block_file_name(&BlockId {
+            let id = BlockId {
                 path: path.to_string(),
                 version: version.to_string(),
                 index: bi,
-            });
-            let shard = &file[..2.min(file.len())];
-            let disk = self.blocks_dir.join(shard).join(&file);
-            if disk.is_file() {
-                continue; // 已在磁盘上
+            };
+
+            // 「已在缓存里」的判断必须查索引，不能查磁盘。
+            //
+            // 原实现查磁盘文件是否存在，于是「磁盘上有、索引里没有」的块
+            // 会被当成已缓存跳过——但读路径是按索引命中的，索引里没有就
+            // 等于没缓存。这正是历史上 322 个孤儿块（5 GB）的来源。
+            if self.index.lock().blocks.contains_key(&id) {
+                continue;
             }
 
             let data = match self.read_range_with_backoff(path, block_start, block_len, bi) {
@@ -1199,23 +1388,15 @@ impl WorkerCtx {
                 return;
             }
 
-            if let Some(parent) = disk.parent() {
-                if std::fs::create_dir_all(parent).is_err() {
-                    continue;
-                }
-            }
-            let tmp = disk.with_extension("blk.tmp");
-            if std::fs::write(&tmp, &data).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                continue;
-            }
-            if disk.exists() {
-                let _ = std::fs::remove_file(&disk);
-            }
-            if std::fs::rename(&tmp, &disk).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                continue;
-            }
+            // 必须走 store_block：它除了写盘还会 **登记索引** 并参与 LRU 淘汰。
+            //
+            // 原实现在这里手写了「建目录 → 写临时文件 → 改名」，写完只加了
+            // 统计计数，**没有登记索引**。后果有三个：
+            // 1. 预取下来的块前台一个都命中不了——读路径按索引命中，
+            //    等于「下一集预取」白拉，切集时照样走网络；
+            // 2. 这些文件成了索引外的孤儿，缓存目录可以无限膨胀；
+            // 3. total_bytes 不含它们，缓存上限统计失真，LRU 也不会淘汰它们。
+            self.store_block(&id, &data);
 
             self.stats
                 .prefetched_blocks
@@ -1282,6 +1463,154 @@ impl WorkerCtx {
         let bs = self.cfg.block_size as u64;
         let all: Vec<u64> = (0..next.size.div_ceil(bs)).collect();
         self.prefetch_blocks(&next.path, &version, next.size, &all);
+    }
+}
+
+/// 把索引落盘（先写临时文件再改名）。
+///
+/// 抽成自由函数是因为**预取线程也要落盘**：预取是缓存块的主要来源，
+/// 只让主线程落盘的话，预取期间进程被强杀照样丢索引。
+///
+/// ## 改名失败时保留旧索引
+///
+/// 旧实现是「目标存在就先删掉、再改名」。Windows 上目标文件被占用时
+/// 改名会失败，这样一删一失败就把索引**弄丢了**——比留着旧版本糟得多。
+/// 现在改名失败时保留磁盘上的旧索引（只是这次不更新），并清掉临时文件。
+fn flush_index_to(dir: &Path, index: &Mutex<Index>) {
+    let snapshot = {
+        let mut idx = index.lock();
+        if !idx.dirty {
+            return;
+        }
+        idx.dirty = false;
+        idx.writes_since_flush = 0;
+        DiskIndex {
+            version: INDEX_FORMAT,
+            blocks: idx
+                .blocks
+                .iter()
+                .map(|(k, m)| (k.clone(), m.clone()))
+                .collect(),
+        }
+    };
+
+    let json = match serde_json::to_string(&snapshot) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!("索引序列化失败：{e}");
+            return;
+        }
+    };
+
+    let path = dir.join("index.json");
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
+        tracing::warn!("索引写入失败：{e}");
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        if path.is_file() {
+            tracing::debug!("索引文件被占用，保留旧版本：{e}");
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            tracing::warn!("索引改名失败：{e}");
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// 块文件路径：按前 2 个十六进制字符分桶，避免单目录几万个文件拖慢目录枚举。
+fn block_path_in(blocks_dir: &Path, file: &str) -> PathBuf {
+    let shard = &file[..2.min(file.len())];
+    blocks_dir.join(shard).join(file)
+}
+
+/// 把一块写到磁盘（临时文件 + 改名）。成功返回块文件名。
+///
+/// 抽成自由函数是因为**读路径和预取线程都要写块**，两边必须走同一套逻辑，
+/// 否则很容易出现「一边登记索引、一边不登记」的偏差——这正是旧版预取
+/// 留下 5 GB 孤儿块的根因。
+///
+/// ## 临时文件名必须唯一
+///
+/// 预取是多线程的（实测并发 4×8 MiB 可达 15.69 MiB/s）。
+/// 若临时名固定为 `blk.tmp`，同一目录下两个线程会互相覆盖对方的临时文件，
+/// 改名时源文件已被别的线程移走 → rename 失败。
+/// 加上线程 id + 递增序号保证唯一。
+fn write_block_file(blocks_dir: &Path, id: &BlockId, data: &[u8]) -> Option<String> {
+    let file = block_file_name(id);
+    let path = block_path_in(blocks_dir, &file);
+
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!("创建缓存子目录失败：{e}");
+            return None;
+        }
+    }
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tid = std::thread::current().id();
+    let tmp = path.with_extension(format!("blk.{:?}.{seq}.tmp", tid));
+
+    if let Err(e) = std::fs::write(&tmp, data) {
+        tracing::warn!("写入缓存块失败：{e}");
+        return None;
+    }
+
+    // ## Windows 上目标已存在时 rename 会失败
+    //
+    // 旧实现在这里「先删目标、再重试 rename」。这个做法有个致命窗口：
+    // 如果重试也失败（临时文件被并发清理、文件被占用等），块就**丢了**——
+    // 磁盘上没有、索引里却登记了。实测在并行测试里偶发复现过。
+    //
+    // 正确做法：同一块的内容必然相同（文件名就是 path+version+index 的哈希），
+    // 所以目标已存在时**保留磁盘上那份**，只删掉自己的临时文件。
+    // 万一留下的是截断文件也不怕——读路径会用 `metadata().len()` 校验长度，
+    // 对不上就当未命中重新拉。
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        if path.is_file() {
+            tracing::debug!("缓存块已存在，保留磁盘上的版本：{}（{e}）", path.display());
+            let _ = std::fs::remove_file(&tmp);
+            return Some(file);
+        }
+        tracing::warn!("缓存块改名失败：{e}");
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+
+    Some(file)
+}
+
+/// LRU 淘汰，直到腾出 `need` 字节。调用方必须持有索引写锁。
+fn evict_blocks(blocks_dir: &Path, stats: &CacheStats, idx: &mut Index, need: u64) {
+    // 按最后访问时间升序排，最久没用的先走
+    let mut order: Vec<(BlockId, u64)> = idx
+        .blocks
+        .iter()
+        .map(|(k, m)| (k.clone(), m.last_access))
+        .collect();
+    order.sort_by_key(|(_, t)| *t);
+
+    let mut freed = 0u64;
+    for (id, _) in order {
+        if freed >= need {
+            break;
+        }
+        if let Some(meta) = idx.remove(&id) {
+            let path = block_path_in(blocks_dir, &meta.file);
+            let _ = std::fs::remove_file(&path);
+            freed += meta.size;
+            stats.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    if freed < need {
+        tracing::warn!(
+            "缓存淘汰未能腾出足够空间（需 {}，释放 {}），可能是外部文件占用",
+            need,
+            freed
+        );
     }
 }
 
@@ -2211,5 +2540,135 @@ mod tests {
             ..Default::default()
         };
         assert!((s2.hit_rate() - 0.75).abs() < 1e-9);
+    }
+
+    // -----------------------------------------------------------------
+    // 回归：预取必须登记索引
+    // -----------------------------------------------------------------
+
+    /// 预取下来的块，前台读必须直接命中，不再走网络。
+    ///
+    /// 旧实现在 `prefetch_blocks` 里手写了写盘逻辑，**没有登记索引**，
+    /// 于是预取块前台一个都命中不了——「下一集预取」等于白拉，
+    /// 还留下大量索引外的孤儿文件。这个测试锁住修复。
+    #[test]
+    fn prefetched_blocks_are_hit_by_foreground_reads() {
+        let dir = temp_dir("prefetch-hit");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(16 * 1024);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0; // 关掉顺序预取，只测显式整文件预取
+        cfg.prefetch_next_episode = false;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.prefetch_whole_file("/a.bin", "e:v1", 16 * 1024);
+
+        assert!(
+            wait_for(|| cache.block_count() >= 16, 5000),
+            "预取应把 16 个块都登记进索引，实际只有 {} 个",
+            cache.block_count()
+        );
+
+        let before = src.range_call_count();
+        let got = cache.read("/a.bin", "e:v1", 16 * 1024, 0, 16 * 1024).unwrap();
+        assert_eq!(got, data, "预取后的前台读应返回正确数据");
+        assert_eq!(
+            src.range_call_count(),
+            before,
+            "预取过的块前台读不应再走网络"
+        );
+
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 回归：启动时清理孤儿块
+    // -----------------------------------------------------------------
+
+    /// 索引外的 `.blk` 和残留 `.tmp` 应在启动时被清掉，索引里的块必须保留。
+    #[test]
+    fn orphan_blocks_are_swept_on_startup() {
+        // 注意：tag 必须唯一。`temp_dir` 只按 tag + pid 区分目录，
+        // 与已有的 `temp_dir("orphan")` 测试重名会在并行执行时互相删文件。
+        let dir = temp_dir("orphan-sweep");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(4096), Some("v1"));
+
+        let kept = block_file_name(&BlockId {
+            path: "/a.bin".to_string(),
+            version: "e:v1".to_string(),
+            index: 0,
+        });
+
+        {
+            let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+            cache.read("/a.bin", "e:v1", 4096, 0, 4096).unwrap();
+            cache.flush_index();
+            assert!(cache.block_count() > 0, "应当已有缓存块");
+        } // drop：预取线程停止
+
+        // 手工造一个索引外的孤儿块，和一个进程被杀留下的半截临时文件
+        let orphan = block_file_name(&BlockId {
+            path: "/ghost.bin".to_string(),
+            version: "e:v1".to_string(),
+            index: 0,
+        });
+        let shard_dir = dir.join("blocks").join(&orphan[..2]);
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        let orphan_path = shard_dir.join(&orphan);
+        std::fs::write(&orphan_path, b"orphan-data").unwrap();
+        let tmp_path = shard_dir.join("dead.blk.ThreadId(1).0.tmp");
+        std::fs::write(&tmp_path, b"half-written").unwrap();
+
+        // 真实孤儿都是小时级的：把修改时间拨到 1 小时前
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for p in [&orphan_path, &tmp_path] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(old).unwrap();
+        }
+
+        // 再造一个「刚刚写入」的索引外块：它可能属于另一个正在运行的实例，
+        // 清理必须放过它。
+        let fresh = shard_dir.join(block_file_name(&BlockId {
+            path: "/fresh.bin".to_string(),
+            version: "e:v1".to_string(),
+            index: 0,
+        }));
+        std::fs::write(&fresh, b"just-written").unwrap();
+
+        // 重新启动
+        let cache2 = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+
+        assert!(!orphan_path.exists(), "索引外的旧孤儿块应被清理");
+        assert!(!tmp_path.exists(), "残留临时文件应被清理");
+        assert!(
+            fresh.exists(),
+            "刚写入的块不应被清理——它可能属于另一个正在运行的实例"
+        );
+        // 诊断：失败时把 blocks 目录的实际内容打出来
+        let mut actual: Vec<(String, u64)> = Vec::new();
+        if let Ok(shards) = std::fs::read_dir(dir.join("blocks")) {
+            for s in shards.flatten() {
+                if let Ok(files) = std::fs::read_dir(s.path()) {
+                    for f in files.flatten() {
+                        actual.push((
+                            f.file_name().to_string_lossy().to_string(),
+                            f.metadata().map(|m| m.len()).unwrap_or(0),
+                        ));
+                    }
+                }
+            }
+        }
+        actual.sort();
+
+        assert!(
+            dir.join("blocks").join(&kept[..2]).join(&kept).is_file(),
+            "索引里的块必须保留；kept={kept}，blocks 实际内容={actual:?}，cache2 索引块数={}",
+            cache2.block_count()
+        );
+
+        cache2.clear();
     }
 }

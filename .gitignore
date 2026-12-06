@@ -1,6 +1,8 @@
 # ---- Rust 构建产物 ----
 target/
 **/target/
+# 隔离构建目录：不覆盖正在运行的 exe
+app/target-iso/
 
 # ---- 内嵌 WinAppSDK 运行时包 ----
 # 由 app/tools/pack_runtime.py 生成，不是源码。

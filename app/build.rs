@@ -47,7 +47,145 @@ fn main() {
     // ERROR_MOD_NOT_FOUND / 延迟加载异常的形式失败，需要在挂载前先做探测。
     println!("cargo:warning=WinFsp 延迟加载已启用：{dll} 将在首次调用时解析");
 
+    embed_resources();
     pack_runtime_bundle();
+}
+
+/// 把图标与版本信息嵌进 exe 的资源段。
+///
+/// ## 为什么必须做
+///
+/// 实测旧版 exe 的 PE 里**资源目录 RVA=0、大小=0**——一个资源都没有。
+/// Windows 取任务栏/窗口图标的方式是读 exe 的第一个 `RT_GROUP_ICON`，
+/// 没有就退化成系统默认的通用程序图标；「属性 → 详细信息」里也全是空的。
+///
+/// ## 为什么用 winresource
+///
+/// 它内部用 `res` crate 纯 Rust 拼出 `.res`（COFF 资源文件），
+/// 不需要 Windows SDK 的 `rc.exe`，所以 GitHub Actions 上不用额外装东西。
+///
+/// ## 刻意不加 manifest
+///
+/// WinAppSDK 的激活靠 `src/runtime.rs` 的自举（解压运行时 + activation context），
+/// 运行时目录里自带 manifest。往 exe 里塞一个 application manifest
+/// 会和自举路径打架，所以这里只放图标和版本信息。
+fn embed_resources() {
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+    let icon = manifest_dir.join("assets").join("icon.ico");
+
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    if !icon.is_file() {
+        println!(
+            "cargo:warning=assets/icon.ico 不存在，本次构建的 exe 没有图标（任务栏会显示默认图标）"
+        );
+        return;
+    }
+
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+
+    let mut res = winresource::WindowsResource::new();
+    res.set_output_directory(&out_dir.to_string_lossy());
+
+    // winresource 默认靠 `reg query` 找 Windows SDK 的 rc.exe。
+    // 实测本机沙箱拦了 reg.exe，它就报「系统找不到指定的路径」并静默跳过，
+    // 所以这里自己扫盘定位，扫不到再退回它的默认逻辑。
+    match find_rc_exe() {
+        Some(rc) => {
+            if let Some(dir) = rc.parent() {
+                println!("cargo:warning=使用资源编译器 {}", rc.display());
+                res.set_toolkit_path(&dir.to_string_lossy());
+            }
+        }
+        None => {
+            println!(
+                "cargo:warning=没扫到 Windows SDK 的 rc.exe，交给 winresource 自行查找（可能失败）"
+            );
+        }
+    }
+
+    res.set_icon(&icon.to_string_lossy());
+    res.set("FileDescription", "WebDAV 挂载工具");
+    res.set("ProductName", "WebDAV Mount");
+    res.set("CompanyName", "wuxianjian10");
+    res.set("LegalCopyright", "MIT License");
+    res.set("OriginalFilename", "webdav-mount.exe");
+    res.set("InternalName", "webdav-mount");
+    res.set("FileVersion", &version);
+    res.set("ProductVersion", &version);
+
+    // 只给主程序嵌资源：`compile()` 会给 crate 里所有 target（包括 lib 和
+    // 临时工具 bin）都挂上 .res，没有意义。
+    if let Err(e) = res.compile_for("webdav-mount") {
+        // 图标只是锦上添花，失败不该让整个构建挂掉。
+        println!("cargo:warning=嵌入图标资源失败：{e}（exe 将使用系统默认图标）");
+    }
+}
+
+/// 找 Windows SDK 的 `rc.exe`。
+///
+/// 优先级：`RC_PATH` 环境变量 > 扫常见 Kits 根目录（取版本号最大的）。
+/// 架构子目录按目标架构选（x86_64 → `x64`）。
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("RC_PATH") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "x86",
+    };
+
+    let mut best: Option<([u32; 4], PathBuf)> = None;
+    for root in [
+        r"C:\Program Files (x86)\Windows Kits\10",
+        r"C:\Program Files\Windows Kits\10",
+    ] {
+        let bin = PathBuf::from(root).join("bin");
+        let Ok(entries) = fs::read_dir(&bin) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(key) = parse_version(&name) else {
+                continue;
+            };
+            let rc = entry.path().join(arch_dir).join("rc.exe");
+            if !rc.is_file() {
+                continue;
+            }
+            if best.as_ref().map_or(true, |(k, _)| key > *k) {
+                best = Some((key, rc));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// 解析 `10.0.26100.0` 形式的目录名，用于比较 SDK 新旧。
+fn parse_version(name: &str) -> Option<[u32; 4]> {
+    let mut out = [0u32; 4];
+    let mut it = name.split('.');
+    for slot in out.iter_mut() {
+        *slot = it.next()?.parse().ok()?;
+    }
+    if it.next().is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 /// 把 WinAppSDK 自包含运行时内嵌进 exe（仅 release）。

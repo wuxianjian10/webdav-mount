@@ -77,6 +77,20 @@ fn main() {
         std::process::exit(1);
     }
 
+    // ---- 点播列表跟随 ----
+    //
+    // 每次轮询都重新读一遍配置，用户在界面上改开关不用重启就能生效。
+    webdav_mount::playlist::spawn(
+        || {
+            let st = webdav_mount::ui::state::state();
+            webdav_mount::playlist::PlaylistSettings::from_app(&st.cfg.settings)
+        },
+        |target| {
+            let caches = webdav_mount::mount::MountManager::global().caches();
+            webdav_mount::playlist::dispatch(&target, &caches);
+        },
+    );
+
     // ---- 界面 ----
     if let Err(e) = ui::run() {
         tracing::error!("界面运行失败：{e}");
@@ -86,6 +100,7 @@ fn main() {
     }
 
     // ---- 收尾 ----
+    webdav_mount::playlist::stop();
     webdav_mount::mount::shutdown_all();
     tracing::info!("程序退出");
 }

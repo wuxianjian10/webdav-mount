@@ -331,9 +331,19 @@ impl MountManager {
         })
     }
 
+    /// 所有已挂载卷的读缓存句柄（点播列表预取用）。
+    ///
+    /// 只克隆 `Arc`，锁内开销极小；真正的 stat 与下载都在锁外。
+    pub fn caches(&self) -> Vec<Arc<ReadCache>> {
+        let g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.values().map(|m| m.cache.clone()).collect()
+    }
+
     /// 清空某个已挂载卷的读缓存。
-    pub fn clear_cache(&self, profile_id: &str) -> bool {
-        let cache = {
+    pub fn clear_cache(&self, profile_id: &str) -> bool {        let cache = {
             let g = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),

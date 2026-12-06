@@ -346,6 +346,44 @@ pub const SHELL: &str = r##"
                   BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                   BorderThickness="1" CornerRadius="8" Padding="18">
             <StackPanel Spacing="14">
+              <TextBlock Text="点播列表跟随" FontSize="16" FontWeight="SemiBold"/>
+              <ToggleSwitch x:Name="PlaylistFollowBox" Header="按点播软件的播放列表预取下一集" OnContent="开" OffContent="关"/>
+              <ToggleSwitch x:Name="PlaylistAutoDiscoverBox" Header="自动识别点播软件进程与端口" OnContent="开" OffContent="关"/>
+              <TextBlock Text="关闭「自动识别」后本程序不会枚举进程、不会试探端口，只按下面手填的地址读取；再关掉最上面的开关则完全不联动，只做正常挂载。" FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
+              <Grid ColumnDefinitions="240,*">
+                <StackPanel Grid.Column="0" Spacing="6" Margin="0,0,10,0">
+                  <TextBlock Text="点播状态接口地址" FontSize="12" Opacity="0.75"/>
+                  <TextBox x:Name="PlaylistUrlBox" PlaceholderText="http://127.0.0.1:8080/api/state"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Spacing="6">
+                  <TextBlock Text="轮询间隔（秒）" FontSize="12" Opacity="0.75"/>
+                  <TextBox x:Name="PlaylistPollBox" PlaceholderText="5"/>
+                </StackPanel>
+              </Grid>
+              <StackPanel Spacing="6">
+                <TextBlock Text="自定义进程名（逗号分隔，留空则只用内置匹配）" FontSize="12" Opacity="0.75"/>
+                <TextBox x:Name="PlaylistNamesBox" PlaceholderText="斗鱼点播影院, DouyuVod"/>
+              </StackPanel>
+              <StackPanel Spacing="6">
+                <TextBlock Text="自定义软件路径（可执行文件或安装目录，留空则不按路径匹配）" FontSize="12" Opacity="0.75"/>
+                <TextBox x:Name="PlaylistPathBox" PlaceholderText="C:\Program Files\MyVod"/>
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button x:Name="PlaylistDetectButton" Content="立即探测"/>
+                <TextBlock x:Name="PlaylistDetectText" Text="" FontSize="12" Opacity="0.8" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              </StackPanel>
+              <StackPanel Spacing="6">
+                <TextBlock x:Name="PlaylistAheadLabel" Text="提前预取 2 集" FontSize="12" Opacity="0.75"/>
+                <Slider x:Name="PlaylistAheadSlider" Minimum="1" Maximum="10" StepFrequency="1" Value="2"/>
+              </StackPanel>
+              <TextBlock Text="开启后会读取点播软件的「当前播放 / 队列 / 片库」状态，把接下来要播的视频提前整份拉进缓存。队列里的点播优先，其次按片库轮播顺序；暂停恢复时优先预取续播点。开关立即生效，不需要重启。" FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
+
+          <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                  BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                  BorderThickness="1" CornerRadius="8" Padding="18">
+            <StackPanel Spacing="14">
               <TextBlock Text="日志" FontSize="16" FontWeight="SemiBold"/>
               <Grid ColumnDefinitions="240,*">
                 <StackPanel Grid.Column="0" Spacing="6" Margin="0,0,10,0">

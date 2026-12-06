@@ -86,6 +86,94 @@ pub fn wire(ui: &Arc<Ui>) {
             }));
     }
     {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_follow_box
+            .Toggled(&RoutedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_auto_discover_box
+            .Toggled(&RoutedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_url_box
+            .TextChanged(&TextChangedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_names_box
+            .TextChanged(&TextChangedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_path_box
+            .TextChanged(&TextChangedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_detect_button
+            .Click(&RoutedEventHandler::new(move |_, _| {
+                run_detect(&u);
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .playlist_poll_box
+            .TextChanged(&TextChangedEventHandler::new(move |_, _| {
+                if !LOADING.load(Ordering::Relaxed) {
+                    pull(&u);
+                }
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui.playlist_ahead_slider.ValueChanged(
+            &naui_winui3::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventHandler::new(
+                move |_, _| {
+                    if !LOADING.load(Ordering::Relaxed) {
+                        pull(&u);
+                    }
+                    Ok(())
+                },
+            ),
+        );
+    }
+    {
         let _ = ui
             .driver_open_button
             .Click(&RoutedEventHandler::new(move |_, _| {
@@ -133,6 +221,29 @@ pub fn load(ui: &Ui) {
     let _ = ui
         .log_keep_box
         .SetText(&HSTRING::from(settings.log_keep_days.to_string()));
+
+    // 点播列表跟随
+    let _ = ui.playlist_follow_box.SetIsOn(settings.playlist_follow);
+    let _ = ui
+        .playlist_auto_discover_box
+        .SetIsOn(settings.playlist_auto_discover);
+    let _ = ui
+        .playlist_url_box
+        .SetText(&HSTRING::from(settings.playlist_url.as_str()));
+    let _ = ui
+        .playlist_poll_box
+        .SetText(&HSTRING::from(settings.playlist_poll_secs.to_string()));
+    let _ = ui
+        .playlist_names_box
+        .SetText(&HSTRING::from(settings.playlist_process_names.as_str()));
+    let _ = ui
+        .playlist_path_box
+        .SetText(&HSTRING::from(settings.playlist_app_path.as_str()));
+    let ahead = settings.playlist_ahead.clamp(1, 10);
+    let _ = ui.playlist_ahead_slider.SetValue2(ahead as f64);
+    let _ = ui
+        .playlist_ahead_label
+        .SetText(&HSTRING::from(format!("提前预取 {ahead} 集")));
 
     let hint = if reg_enabled && !reg_current {
         "⚠ 注册表里的自启命令指向的不是当前这个 exe（程序被移动过）。关掉再打开即可重新登记。"
@@ -189,6 +300,40 @@ pub fn pull(ui: &Ui) {
         .parse::<u32>()
         .ok();
 
+    // 点播列表跟随
+    let playlist_follow = ui.playlist_follow_box.IsOn().unwrap_or(false);
+    let playlist_auto = ui.playlist_auto_discover_box.IsOn().unwrap_or(true);
+    let playlist_url = ui
+        .playlist_url_box
+        .Text()
+        .unwrap_or_default()
+        .to_string()
+        .trim()
+        .to_string();
+    let playlist_poll = ui
+        .playlist_poll_box
+        .Text()
+        .unwrap_or_default()
+        .to_string()
+        .trim()
+        .parse::<u64>()
+        .ok();
+    let playlist_names = ui
+        .playlist_names_box
+        .Text()
+        .unwrap_or_default()
+        .to_string()
+        .trim()
+        .to_string();
+    let playlist_path = ui
+        .playlist_path_box
+        .Text()
+        .unwrap_or_default()
+        .to_string()
+        .trim()
+        .to_string();
+    let playlist_ahead = ui.playlist_ahead_slider.Value().unwrap_or(2.0).round() as u32;
+
     let mut st = state::state();
     st.cfg.settings.start_minimized = start_min;
     st.cfg.settings.close_to_tray = close_tray;
@@ -196,7 +341,24 @@ pub fn pull(ui: &Ui) {
     if let Some(k) = keep {
         st.cfg.settings.log_keep_days = k.clamp(1, 365);
     }
+    st.cfg.settings.playlist_follow = playlist_follow;
+    st.cfg.settings.playlist_auto_discover = playlist_auto;
+    if !playlist_url.is_empty() {
+        st.cfg.settings.playlist_url = playlist_url;
+    }
+    if let Some(p) = playlist_poll {
+        st.cfg.settings.playlist_poll_secs = p.clamp(1, 300);
+    }
+    st.cfg.settings.playlist_process_names = playlist_names;
+    st.cfg.settings.playlist_app_path = playlist_path;
+    st.cfg.settings.playlist_ahead = playlist_ahead.clamp(1, 10);
     st.dirty = true;
+
+    // 设置页没有「保存」按钮，改动必须立刻落盘：
+    // 点播列表跟随是轮询线程在读的，不落盘的话关了窗口设置就丢了。
+    if let Err(e) = st.save() {
+        tracing::warn!("保存设置失败：{e:#}");
+    }
 }
 
 /// 应用开机自启开关（写注册表）。
@@ -225,6 +387,46 @@ fn apply_auto_start(ui: &Ui) {
         }
     }
     load(ui);
+}
+
+/// 立即探测一次点播软件。
+///
+/// 探测要枚举进程 + 逐个端口试探，可能要一两秒，所以放后台线程跑，
+/// 结果回来后再写界面——不能在 UI 线程里同步等。
+fn run_detect(ui: &Arc<Ui>) {
+    let _ = ui
+        .playlist_detect_text
+        .SetText(&HSTRING::from("正在探测…"));
+
+    let settings = {
+        let st = state::state();
+        crate::playlist::PlaylistSettings::from_app(&st.cfg.settings)
+    };
+    let extra: Vec<u16> = crate::discover::port_of_url(&settings.url)
+        .into_iter()
+        .collect();
+    let rules = settings.match_rules();
+    let u = ui.clone();
+
+    std::thread::spawn(move || {
+        let found = crate::discover::discover(&extra, &rules);
+        let text = match &found {
+            Some(d) => d.describe(),
+            None => "未识别到点播软件进程。请确认它正在运行，或在下面手填进程名 / 软件路径 / 接口地址。".to_string(),
+        };
+        // 回到 UI 线程写控件
+        let _ = u.playlist_detect_text.SetText(&HSTRING::from(text));
+        if let Some(d) = found {
+            LOADING.store(true, Ordering::Relaxed);
+            let _ = u.playlist_url_box.SetText(&HSTRING::from(d.url.as_str()));
+            LOADING.store(false, Ordering::Relaxed);
+            let mut st = state::state();
+            st.cfg.settings.playlist_url = d.url;
+            if let Err(e) = st.save() {
+                tracing::warn!("保存探测结果失败：{e:#}");
+            }
+        }
+    });
 }
 
 fn open_url(url: &str) {

@@ -194,6 +194,51 @@ pub struct AppSettings {
     /// 日志文件保留天数。
     #[serde(default = "default_log_keep_days")]
     pub log_keep_days: u32,
+
+    /// 是否跟随外部点播软件的播放列表预取。
+    ///
+    /// 开启后本程序会轮询 [`Self::playlist_url`]，读取点播软件的
+    /// 「当前播放 / 队列 / 片库」状态，算出接下来要播的文件并提前整份拉进缓存。
+    /// 这是「切集不卡」最准的一层：比按文件名猜下一集可靠得多。
+    #[serde(default)]
+    pub playlist_follow: bool,
+
+    /// 点播软件的状态接口地址。
+    #[serde(default = "default_playlist_url")]
+    pub playlist_url: String,
+
+    /// 是否自动从点播软件进程发现状态接口。
+    ///
+    /// 开启时优先用进程监听端口反推地址，找不到才回落到 [`Self::playlist_url`]，
+    /// 这样用户改了端口、或者手填地址过期时仍然能连上。
+    ///
+    /// **关闭后本程序完全不碰点播软件**，只做正常挂载——
+    /// 不枚举进程、不试探端口、不发任何请求。
+    #[serde(default = "default_true")]
+    pub playlist_auto_discover: bool,
+
+    /// 自定义进程名（逗号分隔）。
+    ///
+    /// 自动识别时除了内置的 `斗鱼点播影院` / `DouyuVod*` / `node`，
+    /// 还会匹配这里列出的名字。用户换了打包方式、改了进程名时用。
+    #[serde(default)]
+    pub playlist_process_names: String,
+
+    /// 自定义软件路径（可执行文件或它的安装目录）。
+    ///
+    /// 填了之后会按**路径**匹配进程：进程的镜像路径以它开头就算候选。
+    /// 这比按名字匹配更准——同一个 node.exe 可以是任何项目，
+    /// 但路径是唯一的。
+    #[serde(default)]
+    pub playlist_app_path: String,
+
+    /// 轮询间隔（秒）。
+    #[serde(default = "default_playlist_poll_secs")]
+    pub playlist_poll_secs: u64,
+
+    /// 提前预取几集（含队列与轮播）。
+    #[serde(default = "default_playlist_ahead")]
+    pub playlist_ahead: u32,
 }
 
 /// 顶层配置。
@@ -276,6 +321,15 @@ fn default_log_level() -> String {
 fn default_log_keep_days() -> u32 {
     7
 }
+fn default_playlist_url() -> String {
+    "http://127.0.0.1:8080/api/state".to_string()
+}
+fn default_playlist_poll_secs() -> u64 {
+    5
+}
+fn default_playlist_ahead() -> u32 {
+    2
+}
 
 impl Default for CacheConfig {
     fn default() -> Self {
@@ -311,6 +365,13 @@ impl Default for AppSettings {
             close_to_tray: true,
             log_level: default_log_level(),
             log_keep_days: default_log_keep_days(),
+            playlist_follow: false,
+            playlist_url: default_playlist_url(),
+            playlist_auto_discover: true,
+            playlist_process_names: String::new(),
+            playlist_app_path: String::new(),
+            playlist_poll_secs: default_playlist_poll_secs(),
+            playlist_ahead: default_playlist_ahead(),
         }
     }
 }

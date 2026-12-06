@@ -17,6 +17,8 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_Security",
@@ -62,6 +64,11 @@ flate2 = "1"
 
 [build-dependencies]
 flate2 = "1"
+
+# 把图标与版本信息嵌进 exe 的资源段。
+# 纯 Rust 生成 .res（内部用 `res` crate），不依赖 rc.exe。
+# 没有它的话 exe 里连资源目录都没有，任务栏只能显示系统默认图标。
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"
