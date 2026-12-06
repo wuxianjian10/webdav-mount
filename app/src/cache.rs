@@ -158,10 +158,15 @@ pub struct CacheStats {
     pub prefetched_episodes: AtomicU64,
     pub range_unsupported: AtomicU64,
     pub errors: AtomicU64,
-    /// 被 CDN 风控（HTTP 403）拦下并退避重试的次数。
+    /// 被 CDN **真风控**（HTTP 403/429）拦下的次数。
     ///
     /// 这个数持续增长说明并发太高，需要调低预取线程数或限速。
+    /// 5xx 不算（那是上游故障，见 `upstream_errors`）。
     pub throttled: AtomicU64,
+    /// 上游故障（HTTP 5xx）次数。增长说明远端坏了，调并发没用。
+    pub upstream_errors: AtomicU64,
+    /// 后台预取主动让路的次数。**这是正常行为**，不是错误。
+    pub bg_yields: AtomicU64,
 }
 
 impl CacheStats {
@@ -188,6 +193,8 @@ impl CacheStats {
             range_unsupported: self.range_unsupported.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
             throttled: self.throttled.load(Ordering::Relaxed),
+            upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            bg_yields: self.bg_yields.load(Ordering::Relaxed),
         }
     }
 }
@@ -205,6 +212,12 @@ pub struct StatsSnapshot {
     pub range_unsupported: u64,
     pub errors: u64,
     pub throttled: u64,
+    /// 上游故障（HTTP 5xx）次数。
+    #[serde(default)]
+    pub upstream_errors: u64,
+    /// 后台预取主动让路次数（正常行为）。
+    #[serde(default)]
+    pub bg_yields: u64,
 }
 
 impl StatsSnapshot {
@@ -466,12 +479,31 @@ impl ReadCache {
                     self.fetch_block_no_range(path, bi, block_len)?
                 }
                 Err(e) => {
-                    // 重试与全局冷却已由 WebDavClient + Governor 处理：
-                    // 撞到 403/429/5xx 会触发全局冷却、后台让路，这里只做统计。
-                    if matches!(e, DavError::Forbidden | DavError::Throttled)
-                        || matches!(e, DavError::Status { status, .. } if status == 429 || (500..600).contains(&status))
-                    {
-                        self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                    // 重试与冷却已由 WebDavClient + Governor 处理，这里只做统计。
+                    //
+                    // **三类必须分开计**，否则健康摘要会误导排查：
+                    // - 403/429 = 真风控（我们太吵）→ 要调低并发/限速；
+                    // - 5xx = 上游自己坏了 → 调并发没用，得去修远端；
+                    // - Throttled = 后台预取主动让路 → 这是**正常行为**，不是错误。
+                    //
+                    // 旧实现把三者都算进 `throttled`，于是「风控 29」实际全是
+                    // 上游 500，看着像并发太高，方向完全错了。
+                    match &e {
+                        DavError::Forbidden => {
+                            self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DavError::Status { status, .. } if *status == 429 => {
+                            self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DavError::Status { status, .. } if (500..600).contains(status) => {
+                            self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DavError::Throttled => {
+                            self.stats.bg_yields.fetch_add(1, Ordering::Relaxed);
+                            // 后台让路不是错误，不计入 errors
+                            return Err(e);
+                        }
+                        _ => {}
                     }
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                     return Err(e);
@@ -1100,9 +1132,10 @@ impl ReadCache {
     /// 逐条请求日志要翻几百行才能得出结论，而这一行摘要直接给答案：
     ///
     /// - `命中率` 低 → 预取没跟上，或块被淘汰；
-    /// - `风控` 计数在涨 → 并发太高，需要调低；
-    /// - `让路` 计数在涨但前台正常 → 协调器在正常工作；
-    /// - `未命中` 耗时高但风控为 0 → 远端/网络本身慢。
+    /// - `风控` 在涨 → 并发太高，需要调低；
+    /// - `上游` 在涨 → 远端自己坏了（5xx），调并发没用；
+    /// - `让路` 在涨但前台正常 → 协调器在正常工作；
+    /// - `未命中` 耗时高但风控/上游都是 0 → 远端/网络本身慢。
     pub fn health_summary(&self) -> String {
         let s = &self.stats;
         let hits = s.hits.load(Ordering::Relaxed);
@@ -1115,12 +1148,14 @@ impl ReadCache {
         };
         format!(
             "命中 {hits}/{total}（{rate:.1}%）| 网络 {} MiB | 磁盘 {} MiB | 预取块 {} | 淘汰 {} | \
-             风控 {} | 错误 {} | 队列 {} | 占用 {} MiB{}",
+             风控 {} | 上游 {} | 让路 {} | 错误 {} | 队列 {} | 占用 {} MiB{}",
             s.bytes_from_net.load(Ordering::Relaxed) / (1024 * 1024),
             s.bytes_from_cache.load(Ordering::Relaxed) / (1024 * 1024),
             s.prefetched_blocks.load(Ordering::Relaxed),
             s.evictions.load(Ordering::Relaxed),
             s.throttled.load(Ordering::Relaxed),
+            s.upstream_errors.load(Ordering::Relaxed),
+            s.bg_yields.load(Ordering::Relaxed),
             s.errors.load(Ordering::Relaxed),
             self.pending_jobs(),
             self.used_bytes() / (1024 * 1024),
