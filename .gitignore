@@ -11,6 +11,11 @@ app/assets/runtime_bundle.txt
 # ---- 安装包产物 ----
 dist/
 
+# ---- 本地临时验证工具（不属于交付物）----
+# app/src/bin/mounttest.rs 靠 WDM_URL/WDM_USER/WDM_PASS 环境变量挂真实 WebDAV 做验证，
+# 验证完就该删掉；保留在本地即可，不进公开仓库。
+app/src/bin/mounttest.rs
+
 # ---- 编辑器 / 系统杂项 ----
 .vs/
 .idea/

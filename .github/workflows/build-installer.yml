@@ -32,6 +32,17 @@ jobs:
           $dir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp' -ErrorAction Stop).InstallDir
           Write-Host "WinFsp 安装目录：$dir"
 
+          # WinFsp 的 MSI 默认**不装 SDK**：安装目录里只有 bin/SxS，没有 lib/inc。
+          # 而 winfsp_wrs_sys 只会把 <InstallDir>\lib 加进 LIBPATH，
+          # 所以必须把仓库里自建的导入库放进去，否则链接报
+          #   LNK1181: cannot open input file 'winfsp-x64.lib'
+          # （本地开发机就是手工放的这一步，CI 之前漏了。）
+          $libDir = Join-Path $dir 'lib'
+          New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+          Copy-Item (Join-Path $PWD 'vendor\winfsp-x64.lib') $libDir -Force
+          if (-not (Test-Path (Join-Path $libDir 'winfsp-x64.lib'))) { throw '导入库复制失败' }
+          Write-Host "已放入导入库：$libDir\winfsp-x64.lib"
+
       - name: 首次构建（产出 WinAppSDK 运行时目录）
         working-directory: app
         run: cargo build --release
