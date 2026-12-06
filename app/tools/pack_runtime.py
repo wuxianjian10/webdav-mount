@@ -45,6 +45,22 @@ BUNDLE_DIR_NAME = "naui-winappsdk"
 MANIFEST_NAME = "naui-winappsdk.manifest"
 
 
+def force_utf8_stdio() -> None:
+    """把 stdout/stderr 强制成 UTF-8。
+
+    Windows 上 Python 默认按 locale 编码输出（GitHub Actions 的 windows-latest
+    是 cp1252），本脚本打印的中文会直接抛
+    ``UnicodeEncodeError: 'charmap' codec can't encode characters``，
+    明明打包成功却以退出码 1 失败。errors="replace" 保证任何情况下都不崩。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            # 不是 TextIOWrapper（例如被重定向成自定义对象）就放弃，交给调用方
+            pass
+
+
 def fnv1a64(data: bytes) -> int:
     h = 0xCBF29CE484222325
     for byte in data:
@@ -67,6 +83,7 @@ def collect_files(root: str):
 
 
 def main() -> int:
+    force_utf8_stdio()
     here = os.path.dirname(os.path.abspath(__file__))
     app_dir = os.path.dirname(here)
     bundle_dir = os.path.join(app_dir, "target", "release", BUNDLE_DIR_NAME)

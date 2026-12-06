@@ -49,6 +49,10 @@ jobs:
 
       - name: 打包运行时
         working-directory: app
+        env:
+          # 双保险：脚本内部已把 stdout 强制成 UTF-8，这里再兜一层，
+          # 免得 runner 的 cp1252 让中文输出炸掉（UnicodeEncodeError）。
+          PYTHONIOENCODING: utf-8
         run: python tools/pack_runtime.py
 
       - name: 二次构建（把运行时内嵌进 exe）
