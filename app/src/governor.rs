@@ -20,9 +20,10 @@
 //!
 //! | 机制 | 作用 |
 //! |---|---|
-//! | 全局冷却 | 任何请求撞到 403/429/5xx → 所有请求一起停，指数退避（1s→2s→…→30s） |
+//! | 全局冷却 | 任何请求撞到 **403/429** → 所有请求一起停，指数退避（1s→2s→…→30s） |
 //! | 前台优先 | 前台读在途时，后台预取**不发起新请求**；冷却期后台完全让路 |
 //! | 自适应配额 | 撞过风控后后台并发降到 1，连续成功 N 次才逐步恢复 |
+//! | 上游故障 | **5xx 不冷却**（远端自己坏了，退避无意义），只停后台预取并定期试探 |
 //!
 //! 关键点是**宁可让预取慢，不可让前台失败**：预取是优化，前台读是用户正在等的。
 
@@ -63,6 +64,12 @@ pub struct GovernorConfig {
     /// 用来打散突发——CDN 风控往往按「单位时间请求数」判定，
     /// 而不只是并发数。
     pub min_gap: Duration,
+
+    /// 上游连续故障后，隔多久放行**一个**后台试探请求。
+    ///
+    /// 没有它预取会永久停摆：`upstream_fails` 只能在请求成功时清零，
+    /// 而后台配额为 0 时没人发请求，也就没有成功来复位——形成死锁。
+    pub upstream_probe_after: Duration,
 }
 
 impl Default for GovernorConfig {
@@ -77,6 +84,9 @@ impl Default for GovernorConfig {
             max_bg_inflight: 1,
             recover_after_ok: 24,
             min_gap: Duration::ZERO,
+            // 60 秒：远端故障通常几分钟内自愈；试探太频繁会加重它负担，
+            // 太稀疏会让预取停摆太久（下一集开播时才重新预取就来不及了）。
+            upstream_probe_after: Duration::from_secs(60),
         }
     }
 }
@@ -98,6 +108,8 @@ struct GovState {
     /// **连续**上游故障（5xx）次数。与风控分开统计——
     /// 5xx 是远端自己坏了，退避重试没有意义；403/429 才是「我们太吵」。
     upstream_fails: u32,
+    /// 最近一次上游故障的时刻（用于「隔多久放行一次试探」）。
+    last_upstream_fail: Option<Instant>,
     /// 最近一次上游故障的摘要（响应体里捞出来的那句话）。
     last_upstream_detail: String,
 }
@@ -112,6 +124,7 @@ impl Default for GovState {
             bg_inflight: 0,
             last_request: None,
             upstream_fails: 0,
+            last_upstream_fail: None,
             last_upstream_detail: String::new(),
         }
     }
@@ -138,6 +151,8 @@ pub struct Governor {
     pub fg_waits: AtomicU64,
     /// 上游故障（5xx）累计次数。
     pub upstream_errors: AtomicU64,
+    /// 传输中途断流累计次数（**不进冷却**，见 [`Governor::report_transport_error`]）。
+    pub transport_errors: AtomicU64,
 }
 
 impl Governor {
@@ -152,6 +167,7 @@ impl Governor {
             bg_started_under_fg: AtomicU64::new(0),
             fg_waits: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
+            transport_errors: AtomicU64::new(0),
         }
     }
 
@@ -167,8 +183,20 @@ impl Governor {
         }
         // 上游已经连续报 5xx：预取纯属浪费——远端根本给不出数据，
         // 再打只会加重它的负担。前台仍会继续试（用户在等）。
+        //
+        // 但**必须留一个试探口子**：`upstream_fails` 只能被成功请求清零，
+        // 而配额为 0 时后台不发请求、前台没流量时也没人发，
+        // 于是「上游恢复」永远没人知道，预取永久停摆（实测已复现）。
+        // 距上次故障超过 `upstream_probe_after` 就放行 1 个试探请求。
         if st.upstream_fails >= 2 {
-            return 0;
+            let since = st
+                .last_upstream_fail
+                .map(|t| Instant::now().saturating_duration_since(t))
+                .unwrap_or(Duration::ZERO);
+            if since < self.cfg.upstream_probe_after {
+                return 0;
+            }
+            return 1.min(self.cfg.max_bg_inflight.max(1));
         }
         if st.strikes > 0 {
             // 刚撞过风控：压到 1，观察一段时间
@@ -287,8 +315,11 @@ impl Governor {
 
     /// 上报一次请求结果。
     ///
-    /// `throttled = true` 表示撞到了 403/429/5xx——立即进入全局冷却，
+    /// `throttled = true` 表示撞到了 **403/429**——立即进入全局冷却，
     /// 并把风控计数加一（退避翻倍）。
+    ///
+    /// **5xx 不要走这里**，用 [`Self::report_upstream_error`]；
+    /// 传输断流用 [`Self::report_transport_error`]。两者都不该触发冷却。
     pub fn report(&self, throttled: bool) {
         if !self.cfg.enabled {
             return;
@@ -339,6 +370,7 @@ impl Governor {
                     st.last_upstream_detail
                 );
                 st.upstream_fails = 0;
+                st.last_upstream_fail = None;
                 st.last_upstream_detail.clear();
             }
             if st.ok_streak >= self.cfg.recover_after_ok {
@@ -375,6 +407,7 @@ impl Governor {
 
         let mut st = self.st.lock();
         st.upstream_fails = st.upstream_fails.saturating_add(1);
+        st.last_upstream_fail = Some(Instant::now());
         st.last_upstream_detail = detail.to_string();
 
         let fails = st.upstream_fails;
@@ -387,6 +420,26 @@ impl Governor {
                 "[上游] 远端返回 5xx（连续第 {fails} 次）：{detail}；后台预取配额={bg}"
             );
         }
+        self.cond.notify_all();
+    }
+
+    /// 上报一次**传输中途断流**（已拿到 206，body 读到一半断了）。
+    ///
+    /// ## 为什么不能当风控处理
+    ///
+    /// 旧实现直接 `report(true)`，结果一次网络抖动就让**所有**请求一起进
+    /// 全局冷却（1s → 30s 指数退避）。但断流绝大多数是 CDN 限速、
+    /// 链路抖动或服务端提前关闭连接，跟「我们太吵」不是一回事；
+    /// 误判的代价是播放被自己的冷却卡住。
+    ///
+    /// 所以这里只计数 + 日志，**不冷却、不加 strikes、不停后台**。
+    /// 调用方自己的重试次数已经限制了总请求数。
+    pub fn report_transport_error(&self, detail: &str) {
+        self.transport_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            "[传输] 中途断流（累计 {} 次）：{detail}；不计入风控冷却",
+            self.transport_errors.load(Ordering::Relaxed)
+        );
         self.cond.notify_all();
     }
 
@@ -433,6 +486,7 @@ impl Governor {
             bg_started_under_fg: self.bg_started_under_fg.load(Ordering::Relaxed),
             fg_waits: self.fg_waits.load(Ordering::Relaxed),
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            transport_errors: self.transport_errors.load(Ordering::Relaxed),
             upstream_fails: st.upstream_fails,
             last_upstream_detail: st.last_upstream_detail.clone(),
         }
@@ -454,6 +508,8 @@ pub struct GovSnapshot {
     pub bg_started_under_fg: u64,
     pub fg_waits: u64,
     pub upstream_errors: u64,
+    /// 传输中途断流累计次数（不进冷却）。
+    pub transport_errors: u64,
     /// 连续上游故障次数（0 表示远端健康）。
     pub upstream_fails: u32,
     /// 最近一次上游故障的摘要。
@@ -728,5 +784,57 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(g.snapshot().fg_inflight, 0, "所有许可都应归还");
+    }
+
+    /// 回归：上游连续 5xx 后预取**不能永久停摆**。
+    ///
+    /// 旧实现 `upstream_fails >= 2 → 后台配额 0`，而 `upstream_fails`
+    /// 只能被成功请求清零 —— 配额为 0 就没人发请求，也就没有成功，
+    /// 死锁。实测复现：连续三次健康摘要网络流量全为 0、队列 0。
+    #[test]
+    fn upstream_failure_does_not_permanently_stop_prefetch() {
+        let g = Arc::new(Governor::new(GovernorConfig {
+            upstream_probe_after: Duration::from_millis(120),
+            max_bg_inflight: 2,
+            ..Default::default()
+        }));
+
+        g.report_upstream_error("boom");
+        g.report_upstream_error("boom");
+        assert_eq!(g.snapshot().bg_limit, 0, "刚故障时后台必须全停");
+        assert!(
+            g.acquire_bg(Duration::from_millis(20)).is_none(),
+            "试探间隔内不应放行"
+        );
+
+        std::thread::sleep(Duration::from_millis(160));
+        assert_eq!(
+            g.snapshot().bg_limit,
+            1,
+            "超过试探间隔后应放行 1 个试探请求，否则预取永久停摆"
+        );
+        let probe = g
+            .acquire_bg(Duration::from_millis(50))
+            .expect("试探请求应能发出");
+        drop(probe);
+
+        // 试探成功 → 完全恢复
+        g.report(false);
+        assert_eq!(g.snapshot().bg_limit, 2, "一次成功就应恢复配额");
+        assert_eq!(g.upstream_fails(), 0);
+    }
+
+    /// 回归：传输断流不能触发全局冷却。
+    #[test]
+    fn transport_error_does_not_trigger_cooldown() {
+        let g = gov();
+        g.report_transport_error("connection reset by peer");
+        assert!(!g.is_cooling(), "断流不是风控，不该进冷却");
+        assert_eq!(g.strikes(), 0, "断流不该加 strikes");
+        assert_eq!(g.snapshot().transport_errors, 1);
+        assert!(
+            g.acquire_bg(Duration::from_millis(20)).is_some(),
+            "断流不该连累后台预取"
+        );
     }
 }

@@ -44,8 +44,8 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTRO
 use url::Url;
 
 use crate::config::{AuthKind, LimitsConfig};
-use crate::governor::{Governor, GovernorConfig, Priority};
-use crate::ratelimit::{ConcurrencyGate, RateLimiter};
+use crate::governor::{BgGuard, FgGuard, Governor, GovernorConfig, Priority};
+use crate::ratelimit::{ConcurrencyGate, GateGuard, RateLimiter};
 
 /// 路径里需要转义的字符集。
 ///
@@ -134,12 +134,50 @@ pub fn summarize_upstream_body(raw: &str) -> String {
 }
 
 /// 读出响应体并摘要（最多读 2 KB，避免服务端返回大 body 时把内存吃掉）。
+///
+/// 同时带上关键响应头：排查 5xx 时，`Content-Type: text/html` 本身就说明
+/// 这是拦截页而不是业务错误；`Content-Length: 21` 说明远端只吐了一句废话。
+/// 上一轮能定位到阿里云 WAF 405 拦截页靠的是运气（那次 body 恰好是 HTML），
+/// 现在把这些头一起记下来，body 为空时也至少有线索。
 fn body_summary(resp: reqwest::blocking::Response) -> String {
     use std::io::Read;
+
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ct = header("content-type");
+    let cl = header("content-length");
+    let server = header("server");
+    let retry_after = header("retry-after");
+
     let mut buf = Vec::new();
     // 读失败不影响主流程：拿不到 body 就当空的
     let _ = resp.take(2048).read_to_end(&mut buf);
-    summarize_upstream_body(&String::from_utf8_lossy(&buf))
+    let body = summarize_upstream_body(&String::from_utf8_lossy(&buf));
+
+    let mut meta: Vec<String> = Vec::new();
+    if !ct.is_empty() {
+        meta.push(format!("Content-Type={ct}"));
+    }
+    if !cl.is_empty() {
+        meta.push(format!("Content-Length={cl}"));
+    }
+    if !server.is_empty() {
+        meta.push(format!("Server={server}"));
+    }
+    if !retry_after.is_empty() {
+        meta.push(format!("Retry-After={retry_after}"));
+    }
+
+    if meta.is_empty() {
+        body
+    } else {
+        format!("{body} [{}]", meta.join(", "))
+    }
 }
 
 /// WebDAV 操作错误。
@@ -294,7 +332,8 @@ pub struct WebDavClient {
     pub up_limiter: Arc<RateLimiter>,
     /// 并发闸门。
     pub gate: Arc<ConcurrencyGate>,
-    /// 全局风控协调器：撞到 403/429/5xx 时全局冷却，前台优先于后台预取。
+    /// 全局风控协调器：撞到 403/429 时全局冷却，前台优先于后台预取。
+    /// 5xx 走 `report_upstream_error`（不冷却），断流走 `report_transport_error`。
     ///
     /// 客户端与缓存引擎的预取线程**共享**同一个实例——
     /// 预取要靠它让路，前台读要靠它等冷却。
@@ -316,6 +355,50 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <d:getetag/>
   </d:prop>
 </d:propfind>"#;
+
+/// 持有许可的响应：**许可守卫活到 body 读完为止**。
+///
+/// ## 为什么需要它
+///
+/// 旧实现里 `acquire_fg/acquire_bg` 和并发闸门的守卫在 `send_follow`
+/// 返回（只拿到**响应头**）时就 drop 了，而 body 是在之后用
+/// `ThrottledReader` 读的。后果有两个：
+///
+/// 1. `max_concurrent` 实际**不限制并发传输**——16 MiB 块传输期间
+///    闸门名额已经还回去了；
+/// 2. 传输期间 `fg_inflight == 0`，后台预取会**在前台传输中插队**，
+///    「前台优先」在最关键的传输阶段失效。
+///
+/// 把守卫和响应绑在一起，作用域结束（body 读完）才归还。
+pub struct HeldResponse<'a> {
+    /// 远端响应（已通过状态检查的判断由调用方做）。
+    pub resp: reqwest::blocking::Response,
+    /// 并发闸门名额。
+    _permit: GateGuard<'a>,
+    /// 协调器许可（前台或后台）。
+    _gov: GovHold<'a>,
+}
+
+impl HeldResponse<'_> {
+    /// 取出响应体，**保留**许可守卫（守卫随 `self` 一起在作用域末释放）。
+    pub fn into_resp(self) -> reqwest::blocking::Response {
+        self.resp
+    }
+
+    /// 响应状态码。
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.resp.status()
+    }
+}
+
+/// 协调器许可的持有者（前台或后台二选一）。
+///
+/// 字段从不被读取——它的唯一作用是**持有守卫**，让许可活到 body 读完。
+#[allow(dead_code)]
+enum GovHold<'a> {
+    Fg(FgGuard<'a>),
+    Bg(BgGuard<'a>),
+}
 
 impl WebDavClient {
     /// 构造客户端。
@@ -476,11 +559,18 @@ impl WebDavClient {
                 "[读] {path} offset={offset} len={len} prio={prio:?} 第 {attempt}/{max_attempts} 次",
             );
 
-            let Some(resp) = self.request_range(path, &range, prio)? else {
+            let Some(held) = self.request_range(path, &range, prio)? else {
                 // 后台让路：不是错误，是「现在别打 CDN」
                 tracing::debug!("[读] {path} offset={offset} 后台让路，放弃本块");
                 return Err(DavError::Throttled);
             };
+            // 拆出许可守卫：它们活到本次迭代结束（= body 读完），
+            // 保证传输期间并发闸门与「前台优先」都真正生效。
+            let HeldResponse {
+                resp,
+                _permit: permit,
+                _gov: gov,
+            } = held;
             let status_code = resp.status();
             let status = status_code.as_u16();
 
@@ -503,16 +593,22 @@ impl WebDavClient {
                         return Ok(Some(buf));
                     }
                     Err(e) => {
-                        // 传输中途断流：按可重试处理
+                        // 传输中途断流：**不是风控**。旧实现调 report(true)，
+                        // 一次网络抖动就让所有请求一起进全局冷却（1s→30s），
+                        // 播放被自己的冷却卡住。这里只计数 + 短暂退避后重试。
                         let de = DavError::Network(e.to_string());
                         tracing::warn!(
                             "[读] {path} offset={offset} 传输中断（第 {attempt}/{max_attempts} 次）：{e}"
                         );
-                        self.governor.report(true);
+                        self.governor.report_transport_error(&e.to_string());
                         last_err = Some(de);
                         if attempt >= max_attempts {
                             break;
                         }
+                        // 先归还许可再退避，别占着名额睡觉。
+                        drop(permit);
+                        drop(gov);
+                        std::thread::sleep(Duration::from_millis(150 * attempt as u64));
                         continue;
                     }
                 }
@@ -586,12 +682,18 @@ impl WebDavClient {
 
     /// 整文件读取（Range 不可用时的退路，以及预热整文件用）。
     pub fn read_all(&self, path: &str) -> Result<Vec<u8>, DavError> {
-        let resp = self
+        let held = self
             .request_range(path, "", Priority::Foreground)?
             .ok_or(DavError::Throttled)?;
-        if !resp.status().is_success() {
-            return Err(self.status_error(resp.status(), path));
+        if !held.status().is_success() {
+            return Err(self.status_error(held.status(), path));
         }
+        // 许可守卫留到 body 读完
+        let HeldResponse {
+            resp,
+            _permit,
+            _gov,
+        } = held;
         let mut buf = Vec::new();
         let mut reader = ThrottledReader::new(resp, self.down_limiter.clone());
         reader
@@ -603,14 +705,16 @@ impl WebDavClient {
     /// 流式读取（视频预取用，边下边落盘，不在内存里攒几 G）。
     ///
     /// 返回一个已通过状态检查的响应，调用方负责读 body。
-    pub fn open_read(&self, path: &str) -> Result<reqwest::blocking::Response, DavError> {
-        let resp = self
+    /// **必须把返回值活到 body 读完**——许可守卫绑在上面，
+    /// 提前 drop 会让并发闸门和「前台优先」在传输阶段失效。
+    pub fn open_read(&self, path: &str) -> Result<HeldResponse<'_>, DavError> {
+        let held = self
             .request_range(path, "", Priority::Foreground)?
             .ok_or(DavError::Throttled)?;
-        if !resp.status().is_success() {
-            return Err(self.status_error(resp.status(), path));
+        if !held.status().is_success() {
+            return Err(self.status_error(held.status(), path));
         }
-        Ok(resp)
+        Ok(held)
     }
 
     /// 上传整个文件。
@@ -838,33 +942,40 @@ impl WebDavClient {
     /// 走协调器拿许可：前台请求只等冷却，后台请求还要给前台让路。
     /// 拿不到后台许可时返回 `Ok(None)`，调用方应当**放弃本次预取**，
     /// 而不是排队死等——预取是优化，不该跟正在播放的读抢 CDN。
-    fn request_range(
-        &self,
+    ///
+    /// 返回的 [`HeldResponse`] **带着许可守卫**：调用方必须把它活到
+    /// body 读完，否则「前台优先」和并发闸门在传输阶段就失效了。
+    fn request_range<'a>(
+        &'a self,
         path: &str,
         range: &str,
         prio: Priority,
-    ) -> Result<Option<reqwest::blocking::Response>, DavError> {
+    ) -> Result<Option<HeldResponse<'a>>, DavError> {
         // 后台最多等 2 秒让路窗口；等不到就放弃这一块。
         const BG_YIELD_WAIT: Duration = Duration::from_millis(2000);
 
-        let _bg_guard;
         match prio {
             Priority::Foreground => {
-                let _fg = self.governor.acquire_fg();
-                let _permit = self.gate.acquire();
-                let resp = self.send_follow(reqwest::Method::GET, path, range);
-                drop(_fg);
-                return resp.map(Some);
+                let fg = self.governor.acquire_fg();
+                let permit = self.gate.acquire();
+                let resp = self.send_follow(reqwest::Method::GET, path, range)?;
+                Ok(Some(HeldResponse {
+                    resp,
+                    _permit: permit,
+                    _gov: GovHold::Fg(fg),
+                }))
             }
             Priority::Background => {
-                match self.governor.acquire_bg(BG_YIELD_WAIT) {
-                    Some(g) => _bg_guard = g,
-                    None => return Ok(None),
-                }
-                let _permit = self.gate.acquire();
-                let resp = self.send_follow(reqwest::Method::GET, path, range);
-                drop(_bg_guard);
-                return resp.map(Some);
+                let Some(bg) = self.governor.acquire_bg(BG_YIELD_WAIT) else {
+                    return Ok(None);
+                };
+                let permit = self.gate.acquire();
+                let resp = self.send_follow(reqwest::Method::GET, path, range)?;
+                Ok(Some(HeldResponse {
+                    resp,
+                    _permit: permit,
+                    _gov: GovHold::Bg(bg),
+                }))
             }
         }
     }
@@ -958,13 +1069,20 @@ impl WebDavClient {
             403 => DavError::Forbidden,
             404 => DavError::NotFound(path.to_string()),
             405 => DavError::AlreadyExists(path.to_string()),
-            s => DavError::Status {
-                status: s,
-                message: format!(
-                    "{path}：{}；{detail}",
-                    status.canonical_reason().unwrap_or("未知")
-                ),
-            },
+            s => {
+                let reason = status.canonical_reason().unwrap_or("未知");
+                // detail 里已经含同一句话时不重复拼接——
+                // 旧日志出现过「…：Internal Server Error；Internal Server Error」。
+                let message = if detail.contains(reason) {
+                    format!("{path}：{detail}")
+                } else {
+                    format!("{path}：{reason}；{detail}")
+                };
+                DavError::Status {
+                    status: s,
+                    message,
+                }
+            }
         }
     }
 
