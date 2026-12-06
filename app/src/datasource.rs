@@ -29,11 +29,34 @@ pub trait DataSource: Send + Sync {
     fn read_range(&self, path: &str, offset: u64, len: u64)
         -> Result<Option<Vec<u8>>, DavError>;
 
+    /// **后台**优先级的区间读（预取用）。
+    ///
+    /// 与 [`Self::read_range`] 的区别：会主动给前台读让路。
+    /// 前台有请求在途、或远端正在风控冷却时，它会放弃并返回
+    /// [`DavError::Throttled`]，调用方应跳过这一块。
+    ///
+    /// 默认实现退回前台读——测试用的假数据源不需要区分优先级。
+    fn read_range_bg(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, DavError> {
+        self.read_range(path, offset, len)
+    }
+
     /// 整文件读取（Range 不可用时的退路）。
     fn read_all(&self, path: &str) -> Result<Vec<u8>, DavError>;
 
     /// 列目录（不含目录自身）。
     fn list(&self, dir: &str) -> Result<Vec<DavEntry>, DavError>;
+
+    /// 风控/上游故障协调器的状态快照（健康摘要用）。
+    ///
+    /// 默认 `None`：测试用的假数据源没有协调器。
+    fn governor_snapshot(&self) -> Option<crate::governor::GovSnapshot> {
+        None
+    }
 }
 
 impl DataSource for WebDavClient {
@@ -50,12 +73,25 @@ impl DataSource for WebDavClient {
         WebDavClient::read_range(self, path, offset, len)
     }
 
+    fn read_range_bg(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, DavError> {
+        WebDavClient::read_range_bg(self, path, offset, len)
+    }
+
     fn read_all(&self, path: &str) -> Result<Vec<u8>, DavError> {
         WebDavClient::read_all(self, path)
     }
 
     fn list(&self, dir: &str) -> Result<Vec<DavEntry>, DavError> {
         WebDavClient::list(self, dir)
+    }
+
+    fn governor_snapshot(&self) -> Option<crate::governor::GovSnapshot> {
+        Some(self.governor.snapshot())
     }
 }
 

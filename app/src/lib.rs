@@ -23,6 +23,7 @@ pub mod datasource;
 pub mod discover;
 pub mod dpapi;
 pub mod fs;
+pub mod governor;
 pub mod logging;
 pub mod metacache;
 pub mod mount;

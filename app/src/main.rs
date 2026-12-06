@@ -91,6 +91,32 @@ fn main() {
         },
     );
 
+    // ---- 健康摘要 ----
+    //
+    // 每 30 秒往日志里写一行缓存与风控摘要。用户报「播放卡顿」时，
+    // 这一行能直接区分问题在哪一层：命中率低（预取没跟上）、风控计数在涨
+    // （并发太高）、还是未命中耗时高但风控为 0（远端本身慢）。
+    // 逐条请求日志要翻几百行才能得出同样的结论。
+    std::thread::Builder::new()
+        .name("wdm-health".into())
+        .spawn(|| {
+            use std::time::Duration;
+            loop {
+                // 分片睡眠，保证进程退出时不会卡住 30 秒
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                let caches = webdav_mount::mount::MountManager::global().caches();
+                if caches.is_empty() {
+                    continue;
+                }
+                for (i, c) in caches.iter().enumerate() {
+                    tracing::info!("[健康] 挂载点 #{} {}", i, c.health_summary());
+                }
+            }
+        })
+        .ok();
+
     // ---- 界面 ----
     if let Err(e) = ui::run() {
         tracing::error!("界面运行失败：{e}");

@@ -176,6 +176,13 @@ pub fn load(ui: &Ui) {
             let _ = ui
                 .concurrency_slider
                 .SetValue2(p.limits.max_concurrent as f64);
+            let _ = ui.risk_guard_box.SetIsOn(p.limits.risk_guard);
+            let _ = ui
+                .prefetch_concurrency_slider
+                .SetValue2(p.limits.prefetch_concurrency.max(1) as f64);
+            let _ = ui
+                .min_request_gap_box
+                .SetText(&HSTRING::from(p.limits.min_request_gap_ms.to_string()));
             let _ = ui.write_cache_box.SetIsOn(p.cache.write_cache);
 
             let default_dir = crate::paths::default_cache_dir(&p.id);
@@ -236,6 +243,24 @@ pub fn pull(ui: &Ui) {
     p.cache.prefetch_next_episode = next_ep;
     p.cache.prefetch_threshold = threshold.clamp(0.0, 1.0);
     p.limits.max_concurrent = concurrency.max(1);
+    p.limits.risk_guard = ui.risk_guard_box.IsOn().unwrap_or(true);
+    p.limits.prefetch_concurrency = ui
+        .prefetch_concurrency_slider
+        .Value()
+        .unwrap_or(1.0)
+        .round()
+        .clamp(1.0, 4.0) as u32;
+    if let Some(gap) = ui
+        .min_request_gap_box
+        .Text()
+        .unwrap_or_default()
+        .to_string()
+        .trim()
+        .parse::<u64>()
+        .ok()
+    {
+        p.limits.min_request_gap_ms = gap.min(5000);
+    }
     p.cache.write_cache = write_cache;
     st.dirty = true;
 
@@ -259,6 +284,15 @@ fn update_labels(ui: &Ui) {
     let _ = ui
         .concurrency_label
         .SetText(&HSTRING::from(format!("最大并发：{cc:.0}")));
+
+    let pc = ui
+        .prefetch_concurrency_slider
+        .Value()
+        .unwrap_or(1.0)
+        .round();
+    let _ = ui
+        .prefetch_concurrency_label
+        .SetText(&HSTRING::from(format!("后台预取并发：{pc:.0}")));
 
     // 缓存大小解析提示
     let size_text = ui.cache_size_box.Text().unwrap_or_default().to_string();

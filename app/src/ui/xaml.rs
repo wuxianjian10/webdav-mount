@@ -254,6 +254,18 @@ pub const SHELL: &str = r##"
                 </StackPanel>
               </Grid>
               <TextBlock Text="并发过高可能触发远端或 CDN 的风控（表现为 403）。遇到卡顿时先把并发降到 2–4。" FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
+              <ToggleSwitch x:Name="RiskGuardBox" Header="风控保护（撞到 403/429/5xx 时全局冷却，播放优先）" OnContent="开" OffContent="关"/>
+              <Grid ColumnDefinitions="240,*">
+                <StackPanel Grid.Column="0" Spacing="6" Margin="0,0,10,0">
+                  <TextBlock x:Name="PrefetchConcurrencyLabel" Text="后台预取并发：1" FontSize="12" Opacity="0.75"/>
+                  <Slider x:Name="PrefetchConcurrencySlider" Minimum="1" Maximum="4" StepFrequency="1" Value="1"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Spacing="6">
+                  <TextBlock Text="请求最小间隔（毫秒，0=不限）" FontSize="12" Opacity="0.75"/>
+                  <TextBox x:Name="MinRequestGapBox" PlaceholderText="0"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock Text="风控保护开启后：任何请求撞到 403/429/5xx 都会让所有请求一起冷却（1s→2s→…→30s），冷却期间后台预取完全让路，正在播放的读优先。预取并发建议保持 1。" FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
             </StackPanel>
           </Border>
 

@@ -332,9 +332,11 @@ impl WebDavFs {
                 STATUS_IO_DEVICE_ERROR
             }
             DavError::Parse(_) | DavError::BadUrl(_) => STATUS_IO_DEVICE_ERROR,
-            // 取消与限速器故障都归为 IO 错误：都不是「文件不存在」，
+            // 取消、让路与限速器故障都归为 IO 错误：都不是「文件不存在」，
             // 也不是「权限不足」，不能让资源管理器给出误导性提示。
-            DavError::Cancelled | DavError::RateLimit(_) => STATUS_IO_DEVICE_ERROR,
+            DavError::Cancelled | DavError::RateLimit(_) | DavError::Throttled => {
+                STATUS_IO_DEVICE_ERROR
+            }
         };
         tracing::debug!("{path}：{e} → {status:#x}");
         status

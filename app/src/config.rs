@@ -166,6 +166,30 @@ pub struct LimitsConfig {
     /// 最大并发请求数。
     #[serde(default = "default_concurrency")]
     pub max_concurrent: u32,
+
+    /// 是否启用风控保护（全局冷却 + 前台优先 + 预取让路）。
+    ///
+    /// 实测 115 CDN 在并发偏高时返回 403/429/500，而同一请求换条连接就成功。
+    /// 开启后：任何请求撞到这些状态码都会触发**全局**冷却（指数退避），
+    /// 冷却期间后台预取完全让路，前台读优先。
+    ///
+    /// 关闭后恢复旧行为（各请求自行其是），仅在服务端没有风控时才该关。
+    #[serde(default = "default_true")]
+    pub risk_guard: bool,
+
+    /// 后台预取的最大并发数。
+    ///
+    /// 默认 1：实测 3 并发就触发 115 风控。预取慢一点没人察觉，
+    /// 播放卡顿用户立刻就能感觉到。
+    #[serde(default = "default_prefetch_concurrency")]
+    pub prefetch_concurrency: u32,
+
+    /// 任意两次请求之间的最小间隔（毫秒）。0 表示不限。
+    ///
+    /// CDN 风控常按「单位时间请求数」判定，不只是并发数。
+    /// 调大可以打散突发，代价是预取吞吐下降。
+    #[serde(default)]
+    pub min_request_gap_ms: u64,
 }
 
 /// 应用级设置（与具体挂载点无关）。
@@ -306,6 +330,9 @@ fn default_dirty_limit() -> u64 {
 fn default_concurrency() -> u32 {
     6
 }
+fn default_prefetch_concurrency() -> u32 {
+    1
+}
 fn default_connect_timeout() -> u64 {
     10
 }
@@ -353,6 +380,9 @@ impl Default for LimitsConfig {
             download_kbps: 0,
             upload_kbps: 0,
             max_concurrent: default_concurrency(),
+            risk_guard: true,
+            prefetch_concurrency: default_prefetch_concurrency(),
+            min_request_gap_ms: 0,
         }
     }
 }

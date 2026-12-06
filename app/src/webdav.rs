@@ -44,6 +44,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTRO
 use url::Url;
 
 use crate::config::{AuthKind, LimitsConfig};
+use crate::governor::{Governor, GovernorConfig, Priority};
 use crate::ratelimit::{ConcurrencyGate, RateLimiter};
 
 /// 路径里需要转义的字符集。
@@ -85,6 +86,62 @@ fn same_origin(base: &Url, url: &Url) -> bool {
     base.port_or_known_default() == url.port_or_known_default()
 }
 
+/// 按字符数截断（不能按字节切，会把 UTF-8 劈开）。
+fn clip_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// 把远端响应体压成一行可读摘要。
+///
+/// 三种情况分别处理，因为它们指向完全不同的故障层：
+/// 1. AList / OpenList 的业务错误是 JSON：`{"code":500,"message":"failed link: ..."}`，
+///    `message` 里往往直接写着哪一步坏了；
+/// 2. CDN / WAF 的拦截页是一大坨 HTML，需要点明身份，否则日志里只有天书；
+/// 3. 其它：原样截断。
+pub fn summarize_upstream_body(raw: &str) -> String {
+    let one: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .collect();
+    let t = one.trim();
+    if t.is_empty() {
+        return "（响应体为空）".to_string();
+    }
+
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
+            return clip_chars(m, 300);
+        }
+    }
+
+    // 拦截页要**点名**。实测 115 的接口被阿里云 WAF 挡时返回的就是这种页面，
+    // 不点名的话日志里只有一坨 HTML，根本看不出是谁拦的。
+    let hint = if t.contains("errors.aliyun.com") || t.contains("data-spm") {
+        "【阿里云 WAF 拦截页】"
+    } else if t.contains("<title>405</title>") {
+        "【405 拦截页】"
+    } else if t.to_ascii_lowercase().contains("captcha") {
+        "【人机验证页】"
+    } else {
+        ""
+    };
+
+    format!("{hint}{}", clip_chars(t, 300))
+}
+
+/// 读出响应体并摘要（最多读 2 KB，避免服务端返回大 body 时把内存吃掉）。
+fn body_summary(resp: reqwest::blocking::Response) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    // 读失败不影响主流程：拿不到 body 就当空的
+    let _ = resp.take(2048).read_to_end(&mut buf);
+    summarize_upstream_body(&String::from_utf8_lossy(&buf))
+}
+
 /// WebDAV 操作错误。
 #[derive(Debug, thiserror::Error)]
 pub enum DavError {
@@ -96,6 +153,9 @@ pub enum DavError {
 
     #[error("权限不足（HTTP 403）")]
     Forbidden,
+
+    #[error("被风控协调器让路（后台请求主动放弃）")]
+    Throttled,
 
     #[error("路径不存在：{0}")]
     NotFound(String),
@@ -234,6 +294,11 @@ pub struct WebDavClient {
     pub up_limiter: Arc<RateLimiter>,
     /// 并发闸门。
     pub gate: Arc<ConcurrencyGate>,
+    /// 全局风控协调器：撞到 403/429/5xx 时全局冷却，前台优先于后台预取。
+    ///
+    /// 客户端与缓存引擎的预取线程**共享**同一个实例——
+    /// 预取要靠它让路，前台读要靠它等冷却。
+    pub governor: Arc<Governor>,
     /// 重试次数。
     retries: u32,
 }
@@ -312,6 +377,12 @@ impl WebDavClient {
                 limits.upload_kbps,
             ))),
             gate: Arc::new(ConcurrencyGate::new(limits.max_concurrent as usize)),
+            governor: Arc::new(Governor::new(GovernorConfig {
+                enabled: limits.risk_guard,
+                max_bg_inflight: limits.prefetch_concurrency.max(1) as usize,
+                min_gap: Duration::from_millis(limits.min_request_gap_ms),
+                ..Default::default()
+            })),
             retries: retries.max(1),
         })
     }
@@ -345,41 +416,179 @@ impl WebDavClient {
     ///
     /// 这是缓存引擎的核心：按块拉取，不整文件下载。
     /// 返回 `None` 表示服务端不支持 Range（返回 200 而非 206），调用方需要退回整文件读。
+    ///
+    /// 默认**前台**优先级：这是播放器正在等的数据。
     pub fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, DavError> {
+        self.read_range_prio(path, offset, len, Priority::Foreground)
+    }
+
+    /// 后台优先级的 Range 读（预取用）。
+    ///
+    /// 与前台版的区别：会**给前台让路**。前台有读在途、或全局正在冷却时，
+    /// 它会等一小段时间；等不到就返回 [`DavError::Throttled`]，
+    /// 调用方应当跳过这一块（预取是优化，不该跟播放抢）。
+    pub fn read_range_bg(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, DavError> {
+        self.read_range_prio(path, offset, len, Priority::Background)
+    }
+
+    /// 带优先级与风控重试的 Range 读。
+    ///
+    /// ## 为什么要在这里重试
+    ///
+    /// 实测 115 CDN 在并发偏高时返回 **403 / 429 / 500**，而同一个请求
+    /// 换条连接就成功。旧实现只对 403 退避，**500/429 直接把错误抛给播放器**——
+    /// 表现就是「播放一卡一卡」。这里统一处理：
+    ///
+    /// 1. 撞到风控状态码 → 立即上报协调器（触发**全局**冷却，不只自己退避）；
+    /// 2. 退避后重试，退避时长由协调器的冷却期决定（它会等冷却结束才放行）；
+    /// 3. 前台重试次数更多（用户在等），后台更少（失败就跳过）。
+    fn read_range_prio(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+        prio: Priority,
+    ) -> Result<Option<Vec<u8>>, DavError> {
         if len == 0 {
             return Ok(Some(Vec::new()));
         }
         let end = offset.saturating_add(len).saturating_sub(1);
         let range = format!("bytes={offset}-{end}");
 
-        let resp = self.request_range(path, &range)?;
-        let status = resp.status().as_u16();
+        // 前台多重试一次：用户在等，多给一次机会比卡住强。
+        let mut max_attempts: u32 = match prio {
+            Priority::Foreground => 4,
+            Priority::Background => 2,
+        };
 
-        if status == 416 {
-            // Range Not Satisfiable：请求范围超出文件，实际是 EOF
-            return Ok(Some(Vec::new()));
+        let mut last_err: Option<DavError> = None;
+
+        for attempt in 1..=max_attempts {
+            // 请求级日志：定位「到底卡在哪一层」的第一手证据。
+            // 用 debug 级别——正常播放时每块一条，不会刷屏；
+            // 排查时把日志级别调到 debug 就能看到完整时序。
+            tracing::debug!(
+                "[读] {path} offset={offset} len={len} prio={prio:?} 第 {attempt}/{max_attempts} 次",
+            );
+
+            let Some(resp) = self.request_range(path, &range, prio)? else {
+                // 后台让路：不是错误，是「现在别打 CDN」
+                tracing::debug!("[读] {path} offset={offset} 后台让路，放弃本块");
+                return Err(DavError::Throttled);
+            };
+            let status_code = resp.status();
+            let status = status_code.as_u16();
+
+            if status == 416 {
+                // Range Not Satisfiable：请求范围超出文件，实际是 EOF
+                self.governor.report(false);
+                return Ok(Some(Vec::new()));
+            }
+
+            if status == 206 {
+                let mut buf = Vec::with_capacity(len as usize);
+                let mut reader = ThrottledReader::new(resp, self.down_limiter.clone());
+                match reader.read_to_end(&mut buf) {
+                    Ok(_) => {
+                        tracing::debug!(
+                            "[读] {path} offset={offset} HTTP 206 拿到 {} 字节（第 {attempt} 次）",
+                            buf.len()
+                        );
+                        self.governor.report(false);
+                        return Ok(Some(buf));
+                    }
+                    Err(e) => {
+                        // 传输中途断流：按可重试处理
+                        let de = DavError::Network(e.to_string());
+                        tracing::warn!(
+                            "[读] {path} offset={offset} 传输中断（第 {attempt}/{max_attempts} 次）：{e}"
+                        );
+                        self.governor.report(true);
+                        last_err = Some(de);
+                        if attempt >= max_attempts {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if status == 200 {
+                // 服务端忽略了 Range，返回了整文件。调用方需要自己截取。
+                tracing::debug!("[读] {path} offset={offset} 服务端忽略 Range（HTTP 200）");
+                self.governor.report(false);
+                return Ok(None);
+            }
+
+            // 读响应体（限 2 KB）——这是定位「哪一层出问题」的唯一证据。
+            //
+            // 旧实现只取 `canonical_reason()`，body 被整个丢弃，所以日志里那句
+            // 「Internal Server Error」是我们自己拼的，远端真实原因一个字都没留下。
+            // 实测就靠这个才查出：AList 向 115 要直链时被阿里云 WAF 拦（405 拦截页），
+            // AList 只能吐一个 21 字节的裸 500。
+            let detail = body_summary(resp);
+            let err = self.status_error_with(status_code, path, &detail);
+
+            if matches!(status, 403 | 429) {
+                // 风控：我们太吵。退避有意义，且要**全局**冷却（只自己退避没用，
+                // 别的请求还在猛打）。
+                self.governor.report(true);
+                tracing::warn!(
+                    "[读] {path} offset={offset} len={len} 撞到风控 HTTP {status}（第 {attempt}/{max_attempts} 次，prio={prio:?}）：{detail}"
+                );
+                last_err = Some(err);
+                if attempt >= max_attempts {
+                    break;
+                }
+                continue;
+            }
+
+            if (500..600).contains(&status) {
+                // 上游故障：远端自己坏了。
+                //
+                // **刻意不进风控冷却、也不长重试**。旧实现把 5xx 当风控处理：
+                // 4 次尝试 × 指数冷却（最长 30s），实测单次读要 95 秒——
+                // 这正是「播放一卡一卡」的直接原因。远端给不出数据时，
+                // 等再久也一样，不如快速失败让播放器马上知道。
+                self.governor.report_upstream_error(&detail);
+                tracing::warn!(
+                    "[读] {path} offset={offset} len={len} 上游故障 HTTP {status}（第 {attempt} 次，prio={prio:?}）：{detail}"
+                );
+                last_err = Some(err);
+                // 最多再试一次就放弃：前台 2 次、后台 1 次。
+                max_attempts = max_attempts.min(attempt + 1);
+                if attempt >= max_attempts {
+                    break;
+                }
+                continue;
+            }
+
+            // 401/404 这类确定性失败：重试没有意义
+            tracing::warn!("[读] {path} offset={offset} 确定性失败 HTTP {status}，不重试：{err}");
+            self.governor.report(false);
+            return Err(err);
         }
 
-        if status == 206 {
-            let mut buf = Vec::with_capacity(len as usize);
-            let mut reader = ThrottledReader::new(resp, self.down_limiter.clone());
-            reader
-                .read_to_end(&mut buf)
-                .map_err(|e| DavError::Network(e.to_string()))?;
-            return Ok(Some(buf));
-        }
-
-        if status == 200 {
-            // 服务端忽略了 Range，返回了整文件。调用方需要自己截取。
-            return Ok(None);
-        }
-
-        Err(self.status_error(resp.status(), path))
+        tracing::error!(
+            "[读] {path} offset={offset} len={len} 重试 {max_attempts} 次仍失败（prio={prio:?}）：{}",
+            last_err
+                .as_ref()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "未知".into())
+        );
+        Err(last_err.unwrap_or_else(|| DavError::Network("重试次数耗尽".to_string())))
     }
 
     /// 整文件读取（Range 不可用时的退路，以及预热整文件用）。
     pub fn read_all(&self, path: &str) -> Result<Vec<u8>, DavError> {
-        let resp = self.request_range(path, "")?;
+        let resp = self
+            .request_range(path, "", Priority::Foreground)?
+            .ok_or(DavError::Throttled)?;
         if !resp.status().is_success() {
             return Err(self.status_error(resp.status(), path));
         }
@@ -395,7 +604,9 @@ impl WebDavClient {
     ///
     /// 返回一个已通过状态检查的响应，调用方负责读 body。
     pub fn open_read(&self, path: &str) -> Result<reqwest::blocking::Response, DavError> {
-        let resp = self.request_range(path, "")?;
+        let resp = self
+            .request_range(path, "", Priority::Foreground)?
+            .ok_or(DavError::Throttled)?;
         if !resp.status().is_success() {
             return Err(self.status_error(resp.status(), path));
         }
@@ -623,13 +834,39 @@ impl WebDavClient {
     }
 
     /// 发 GET（可带 Range）。`range` 为空串表示不要 Range。
+    ///
+    /// 走协调器拿许可：前台请求只等冷却，后台请求还要给前台让路。
+    /// 拿不到后台许可时返回 `Ok(None)`，调用方应当**放弃本次预取**，
+    /// 而不是排队死等——预取是优化，不该跟正在播放的读抢 CDN。
     fn request_range(
         &self,
         path: &str,
         range: &str,
-    ) -> Result<reqwest::blocking::Response, DavError> {
-        let _permit = self.gate.acquire();
-        self.send_follow(reqwest::Method::GET, path, range)
+        prio: Priority,
+    ) -> Result<Option<reqwest::blocking::Response>, DavError> {
+        // 后台最多等 2 秒让路窗口；等不到就放弃这一块。
+        const BG_YIELD_WAIT: Duration = Duration::from_millis(2000);
+
+        let _bg_guard;
+        match prio {
+            Priority::Foreground => {
+                let _fg = self.governor.acquire_fg();
+                let _permit = self.gate.acquire();
+                let resp = self.send_follow(reqwest::Method::GET, path, range);
+                drop(_fg);
+                return resp.map(Some);
+            }
+            Priority::Background => {
+                match self.governor.acquire_bg(BG_YIELD_WAIT) {
+                    Some(g) => _bg_guard = g,
+                    None => return Ok(None),
+                }
+                let _permit = self.gate.acquire();
+                let resp = self.send_follow(reqwest::Method::GET, path, range);
+                drop(_bg_guard);
+                return resp.map(Some);
+            }
+        }
     }
 
     /// 带重试的发送。
@@ -703,6 +940,19 @@ impl WebDavClient {
 
     /// 把状态码转成结构化错误。
     fn status_error(&self, status: reqwest::StatusCode, path: &str) -> DavError {
+        self.status_error_with(status, path, "（未读取响应体）")
+    }
+
+    /// 同 [`Self::status_error`]，但把远端响应体里的原因带上。
+    ///
+    /// 排查「读取失败」时，光有状态码几乎没用——500 的 body 里往往写着
+    /// 到底是哪一步坏了（AList 的 JSON message、CDN 的拦截页等）。
+    fn status_error_with(
+        &self,
+        status: reqwest::StatusCode,
+        path: &str,
+        detail: &str,
+    ) -> DavError {
         match status.as_u16() {
             401 => DavError::Unauthorized(401),
             403 => DavError::Forbidden,
@@ -710,7 +960,10 @@ impl WebDavClient {
             405 => DavError::AlreadyExists(path.to_string()),
             s => DavError::Status {
                 status: s,
-                message: format!("{path}：{}", status.canonical_reason().unwrap_or("未知")),
+                message: format!(
+                    "{path}：{}；{detail}",
+                    status.canonical_reason().unwrap_or("未知")
+                ),
             },
         }
     }

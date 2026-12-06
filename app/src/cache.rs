@@ -383,6 +383,11 @@ impl ReadCache {
                 self.stats
                     .bytes_from_cache
                     .fetch_add(part.len() as u64, Ordering::Relaxed);
+                // 命中日志：区分「卡在磁盘」还是「卡在网络」的关键。
+                tracing::trace!(
+                    "[缓存] 命中 {path}#{bi} 取 {} 字节（磁盘）",
+                    part.len()
+                );
                 out.extend_from_slice(&part);
                 cur += part.len() as u64;
 
@@ -395,7 +400,19 @@ impl ReadCache {
             // 2. 未命中：整块从远端拉 + 存盘，再切出需要的片段。
             //    整块拉取是必须的——缓存要按块存，不能只存半个块。
             self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            // 未命中是「播放卡顿」最直接的来源，必须留痕。
+            tracing::debug!(
+                "[缓存] 未命中 {path}#{bi}（块 {block_start}..{}，共 {} MiB），开始拉取",
+                block_start + block_len,
+                block_len / (1024 * 1024)
+            );
+            let t0 = std::time::Instant::now();
             let data = self.fetch_block(path, &id, bi, block_len)?;
+            tracing::debug!(
+                "[缓存] 拉取完成 {path}#{bi}：{} 字节，耗时 {:?}",
+                data.len(),
+                t0.elapsed()
+            );
 
             let avail = data.len().saturating_sub(within as usize);
             let take = avail.min((end - cur) as usize);
@@ -448,42 +465,14 @@ impl ReadCache {
                     self.warn_no_range(path);
                     self.fetch_block_no_range(path, bi, block_len)?
                 }
-                Err(DavError::Forbidden) => {
-                    // CDN 风控（并发太密）。前台读是用户正在等的，
-                    // 不能直接失败——退避重试。实测同样请求串行发全部 206。
-                    self.stats.throttled.fetch_add(1, Ordering::Relaxed);
-                    let mut got = None;
-                    for (i, wait) in [800u64, 2500].into_iter().enumerate() {
-                        tracing::debug!(
-                            "读 {path}#{bi} 被限流（403），{wait}ms 后重试（{}/2）",
-                            i + 1
-                        );
-                        std::thread::sleep(Duration::from_millis(wait));
-                        match self.source.read_range(path, start, block_len) {
-                            Ok(Some(d)) => {
-                                self.stats
-                                    .bytes_from_net
-                                    .fetch_add(d.len() as u64, Ordering::Relaxed);
-                                got = Some(d);
-                                break;
-                            }
-                            Ok(None) => break,
-                            Err(DavError::Forbidden) => continue,
-                            Err(e) => {
-                                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    match got {
-                        Some(d) => d,
-                        None => {
-                            self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                            return Err(DavError::Forbidden);
-                        }
-                    }
-                }
                 Err(e) => {
+                    // 重试与全局冷却已由 WebDavClient + Governor 处理：
+                    // 撞到 403/429/5xx 会触发全局冷却、后台让路，这里只做统计。
+                    if matches!(e, DavError::Forbidden | DavError::Throttled)
+                        || matches!(e, DavError::Status { status, .. } if status == 429 || (500..600).contains(&status))
+                    {
+                        self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                     return Err(e);
                 }
@@ -810,11 +799,16 @@ impl ReadCache {
         //   吞吐只有 1.5–2 MiB/s。
         // - 并发 4×8 MiB：15.69 MiB/s，吞吐提升近 10 倍。
         //
-        // **但并发不能高**：实测 3 线程并发预取时，115 CDN 返回 HTTP 403
+        // **但并发不能高**：实测 3 线程并发预取时，115 CDN 返回 HTTP 403/500
         // （风控限流），而同样请求串行发 6 次全部 206。
-        // 所以这里取 2，并给 403 加退避重试（见 `prefetch_blocks`）。
         //
-        // 取 2 的依据：既有并行收益，又不至于像 3–4 那样触发风控。
+        // 旧版这里硬编码 2，结果「顺序预取 2 线程 + 点播预取 2 个整文件 +
+        // 前台读」把 CDN 打到返回 500，前台读直接失败 → 播放卡顿。
+        //
+        // 现在真正的并发上限由 [`crate::governor::Governor`] 控制
+        // （`limits.prefetch_concurrency`，默认 1），它还会在风控冷却期
+        // 把后台配额压到 0。这里保持 2 个消费者线程：闸门排队时
+        // 多一个线程能减少空转，实际并发仍由协调器裁决。
         const PREFETCH_THREADS: usize = 2;
 
         std::thread::Builder::new()
@@ -1097,6 +1091,57 @@ impl ReadCache {
         self.job_tx.as_ref().map(|tx| tx.len()).unwrap_or(0)
     }
 
+    /// 周期性健康摘要（每 30 秒一行）。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 用户报「播放卡顿」时，最难的是判断问题出在哪一层：
+    /// 缓存命中率低？网络慢？还是被风控挡住？
+    /// 逐条请求日志要翻几百行才能得出结论，而这一行摘要直接给答案：
+    ///
+    /// - `命中率` 低 → 预取没跟上，或块被淘汰；
+    /// - `风控` 计数在涨 → 并发太高，需要调低；
+    /// - `让路` 计数在涨但前台正常 → 协调器在正常工作；
+    /// - `未命中` 耗时高但风控为 0 → 远端/网络本身慢。
+    pub fn health_summary(&self) -> String {
+        let s = &self.stats;
+        let hits = s.hits.load(Ordering::Relaxed);
+        let misses = s.misses.load(Ordering::Relaxed);
+        let total = hits + misses;
+        let rate = if total > 0 {
+            hits as f64 / total as f64 * 100.0
+        } else {
+            0.0
+        };
+        format!(
+            "命中 {hits}/{total}（{rate:.1}%）| 网络 {} MiB | 磁盘 {} MiB | 预取块 {} | 淘汰 {} | \
+             风控 {} | 错误 {} | 队列 {} | 占用 {} MiB{}",
+            s.bytes_from_net.load(Ordering::Relaxed) / (1024 * 1024),
+            s.bytes_from_cache.load(Ordering::Relaxed) / (1024 * 1024),
+            s.prefetched_blocks.load(Ordering::Relaxed),
+            s.evictions.load(Ordering::Relaxed),
+            s.throttled.load(Ordering::Relaxed),
+            s.errors.load(Ordering::Relaxed),
+            self.pending_jobs(),
+            self.used_bytes() / (1024 * 1024),
+            self.upstream_note(),
+        )
+    }
+
+    /// 上游故障附注：远端挂了就必须在这里点明，否则看日志的人会以为是我们的问题。
+    fn upstream_note(&self) -> String {
+        let Some(g) = self.source.governor_snapshot() else {
+            return String::new();
+        };
+        if g.upstream_fails == 0 {
+            return String::new();
+        }
+        format!(
+            " | ⚠ 上游故障 连续 {} 次（累计 {}）：{}",
+            g.upstream_fails, g.upstream_errors, g.last_upstream_detail
+        )
+    }
+
     /// 按点播列表预取一个文件。
     ///
     /// 与 [`Self::prefetch_whole_file`] 的区别有两点：
@@ -1268,18 +1313,19 @@ impl WorkerCtx {
         }
     }
 
-    /// 预取一块，遇到 CDN 风控（403）时退避重试。
+    /// 预取一块。
     ///
-    /// ## 为什么 403 要重试
+    /// ## 为什么重试逻辑变了
     ///
-    /// 实测（115 CDN）：并发请求会触发风控返回 403，而**同样请求串行发全部 206**。
-    /// 403 在这里是「并发太密」的暂时状态，不是权限问题——退避一下就好。
+    /// 旧实现只对 403 退避重试（1s、3s），其他错误直接放弃；而且退避是
+    /// **每个预取线程各自**做的——两个线程同时撞风控、各自退避，
+    /// 冷却期互相踩踏。
     ///
-    /// 而 [`crate::webdav::DavError::retryable`] 把 403 判为不可重试（对认证场景
-    /// 是对的：把错误凭据重试三遍可能锁账号）。所以预取路径要自己判断：
-    /// 只对「同一块已经成功读过、这次才 403」的情况退避重试。
+    /// 现在重试与全局冷却都下沉到 [`crate::webdav::WebDavClient::read_range_bg`]
+    /// 与 [`crate::governor::Governor`]：撞到风控会触发**全局**冷却，
+    /// 冷却期间所有预取一起让路，前台读优先。
     ///
-    /// 返回 `None` 表示最终失败。
+    /// 返回 `None` 表示这一块本次放弃（让路或失败）。
     fn read_range_with_backoff(
         &self,
         path: &str,
@@ -1287,65 +1333,47 @@ impl WorkerCtx {
         block_len: u64,
         bi: u64,
     ) -> Option<Vec<u8>> {
-        // 退避：1s、3s。最多 3 次尝试。
-        const BACKOFFS_MS: [u64; 2] = [1000, 3000];
-
-        for attempt in 0..=BACKOFFS_MS.len() {
-            if self.stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            match self.source.read_range(path, block_start, block_len) {
-                Ok(Some(d)) => return Some(d),
-                Ok(None) => {
-                    // 服务端不支持 Range：整文件读一次
-                    return match self.source.read_all(path) {
-                        Ok(all) => {
-                            let s = block_start as usize;
-                            let e = (s + block_len as usize).min(all.len());
-                            Some(all.get(s..e).unwrap_or(&[]).to_vec())
-                        }
-                        Err(e) => {
-                            self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!("预取 {path}#{bi} 整文件读失败：{e}");
-                            None
-                        }
-                    };
-                }
-                Err(DavError::Forbidden) if attempt < BACKOFFS_MS.len() => {
-                    // CDN 风控：退避后重试
-                    let wait = BACKOFFS_MS[attempt];
-                    tracing::debug!(
-                        "预取 {path}#{bi} 被限流（403），{wait}ms 后重试（{}/{}）",
-                        attempt + 1,
-                        BACKOFFS_MS.len()
-                    );
-                    self.stats.throttled.fetch_add(1, Ordering::Relaxed);
-                    // 分片睡眠，保证 stop 能及时生效
-                    let mut left = wait;
-                    while left > 0 {
-                        if self.stop.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        let step = left.min(100);
-                        std::thread::sleep(Duration::from_millis(step));
-                        left -= step;
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.source.read_range_bg(path, block_start, block_len) {
+            Ok(Some(d)) => Some(d),
+            Ok(None) => {
+                // 服务端不支持 Range：整文件读一次
+                match self.source.read_all(path) {
+                    Ok(all) => {
+                        let s = block_start as usize;
+                        let e = (s + block_len as usize).min(all.len());
+                        Some(all.get(s..e).unwrap_or(&[]).to_vec())
+                    }
+                    Err(e) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!("预取 {path}#{bi} 整文件读失败：{e}");
+                        None
                     }
                 }
-                Err(e) => {
-                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!("预取 {path}#{bi} 失败：{e}");
-                    return None;
-                }
+            }
+            Err(DavError::Throttled) => {
+                // 主动让路：不是错误，不计入 errors。
+                // 这一块之后会被读路径重新拉，或下一轮预取补上。
+                tracing::debug!("预取 {path}#{bi} 让路给前台读");
+                None
+            }
+            Err(e) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("预取 {path}#{bi} 失败：{e}");
+                None
             }
         }
-        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!("预取 {path}#{bi} 重试耗尽（持续 403）");
-        None
     }
 
     /// 预取指定块。已存在的块直接跳过，不重复下载。
     fn prefetch_blocks(&self, path: &str, version: &str, file_size: u64, blocks: &[u64]) {
         let bs = self.cfg.block_size as u64;
+
+        // 连续这么多块都失败/让路就停本轮任务，避免对着挂掉的远端空转。
+        const MAX_CONSECUTIVE_PREFETCH_FAIL: u32 = 3;
+        let mut consecutive_fail = 0u32;
 
         for &bi in blocks {
             // 无论成功失败都要从 pending 里摘掉，否则该块永远无法再被投递
@@ -1378,11 +1406,26 @@ impl WorkerCtx {
             let data = match self.read_range_with_backoff(path, block_start, block_len, bi) {
                 Some(d) => d,
                 None => {
-                    // 已重试仍失败：单块失败就停，不要把整个任务打成一串错误。
+                    // 让路或失败：单块放弃，不要把整个任务打成一串错误。
                     // 注意 `done()` 已在上面调用，该块之后可以被重新投递。
-                    return;
+                    //
+                    // 让路时**继续下一块**而不是终止任务：让路是「现在别打 CDN」，
+                    // 不是「这个文件放弃」。终止的话整份预取就白费了，
+                    // 切集时照样卡。但连续失败要停，避免对着挂掉的远端空转。
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    consecutive_fail += 1;
+                    if consecutive_fail >= MAX_CONSECUTIVE_PREFETCH_FAIL {
+                        tracing::debug!(
+                            "预取 {path} 连续 {consecutive_fail} 块失败/让路，暂停本轮任务"
+                        );
+                        return;
+                    }
+                    continue;
                 }
             };
+            consecutive_fail = 0;
 
             if self.stop.load(Ordering::Relaxed) {
                 return;
