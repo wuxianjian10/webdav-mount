@@ -1,0 +1,45 @@
+MOUNTED at W:
+holding for 45s ...
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\autorun.inf", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\autorun.inf", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\autorun.inf", FILE_OPEN, CreateOptions=60, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=120089, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\autorun.inf", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\autorun.inf", FILE_OPEN, CreateOptions=60, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=120089, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\AutoRun.inf", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: >>Create [UT----] "\AutoRun.inf", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=6148], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B33E5A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=bba8], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=000000000000024C[PID=bba8], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=bba8], DesiredAccess=100001, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283D14219A0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283C397F9A0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=bba8], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283C397F9A0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000250[PID=ba94], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: >>Create [UT----] "\", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000250[PID=ba94], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000254[PID=ba94], DesiredAccess=100001, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B62EBA20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B69B2A20: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000254[PID=ba94], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283B69B2A20: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=ba94], DesiredAccess=100001, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: >>Create [UT----] "\hello.txt", FILE_OPEN, CreateOptions=200000, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=ba94], DesiredAccess=80, GrantedAccess=0, ShareAccess=7
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283BF6049A0: >>Create [UT----] "\hello.txt", FILE_OPEN, CreateOptions=400064, FileAttributes=0, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=ba94], DesiredAccess=120089, GrantedAccess=0, ShareAccess=1
+spike-winfsp[TID=b36c]: FFFF9283BF6049A0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=ba94], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: <<Create IoStatus=c0000010[0]
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: >>Create [UT----] "\", FILE_OPEN, CreateOptions=21, FileAttributes=10, Security=NULL, AllocationSize=0:0, AccessToken=0000000000000204[PID=ba94], DesiredAccess=100000, GrantedAccess=0, ShareAccess=3
+spike-winfsp[TID=b36c]: FFFF9283B9A246E0: <<Create IoStatus=c0000010[0]
+UNMOUNTED

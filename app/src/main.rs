@@ -1,0 +1,91 @@
+//! WebDAV Mount 可执行入口。
+//!
+//! 启动顺序有意为之：
+//!
+//! 1. **解析命令行**——`--minimized` 必须在建窗口前就知道，
+//!    否则窗口会先闪一下再隐藏。
+//! 2. **日志**——后面任何一步失败都要有记录。
+//! 3. **单实例**——两个实例抢同一个盘符只会互相打架。
+//! 4. **配置**——加载、解密密码、给界面一份工作副本。
+//! 5. **界面**——阻塞到用户退出。
+//! 6. **收尾**——卸载全部卷。
+
+// release 构建用 GUI 子系统：控制台子系统会被 Windows 无条件分配一个 conhost
+// 黑框窗口，双击运行时非常显眼。debug 保留控制台，方便开发时看输出。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use webdav_mount::ui;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_minimized = args.iter().any(|a| a == "--minimized" || a == "-m");
+
+    // 先读一次配置：日志级别和「启动时最小化」都要在建窗口前知道。
+    let boot_cfg = webdav_mount::config::ConfigStore::new_default().load();
+    let level = boot_cfg.settings.log_level;
+    // `--minimized` 优先；否则看设置项。
+    let start_minimized = cli_minimized || boot_cfg.settings.start_minimized;
+    let _handle = match webdav_mount::logging::init(&level) {
+        Ok(h) => h,
+        Err(e) => {
+            // GUI 子系统下没有控制台，eprintln! 会被静默丢弃，
+            // 所以启动期的致命错误一律走 MessageBox。
+            ui::fatal_startup(&format!("日志初始化失败：{e:#}"));
+            std::process::exit(1);
+        }
+    };
+
+    tracing::info!(
+        "WebDAV Mount {} 启动（minimized={start_minimized}）",
+        env!("CARGO_PKG_VERSION")
+    );
+    tracing::info!("DPAPI 可用：{}", webdav_mount::dpapi::is_available());
+
+    // ---- 单 exe 自举 ----
+    //
+    // 必须在获取单实例锁**之前**：子进程要自己拿锁。
+    //
+    // 内嵌了 WinAppSDK 运行时的单 exe 会把自己复制到运行时目录再重启——
+    // WinUI 的资源系统按 exe 所在目录找 `.pri`，运行时不在 exe 旁边就起不来。
+    // 已经是运行时目录里的副本（或绿色目录部署、debug 构建）时这里什么都不做。
+    if webdav_mount::runtime::should_bootstrap() {
+        match webdav_mount::runtime::bootstrap() {
+            Ok(()) => {
+                tracing::info!("自举完成，交由子进程接管，本进程退出");
+                return;
+            }
+            Err(e) => {
+                tracing::error!("自举失败：{e:#}");
+                ui::fatal_startup(&format!("自举失败：{e:#}"));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // ---- 单实例 ----
+    if ui::acquire_single_instance().is_none() {
+        tracing::warn!("已有实例在运行，本次启动退出");
+        // 让已经在跑的那个实例把窗口显示出来
+        ui::signal_existing_instance();
+        return;
+    }
+
+    // ---- 配置 ----
+    if let Err(e) = ui::state::init(start_minimized) {
+        tracing::error!("初始化界面状态失败：{e:#}");
+        ui::fatal_startup(&format!("初始化界面状态失败：{e:#}"));
+        std::process::exit(1);
+    }
+
+    // ---- 界面 ----
+    if let Err(e) = ui::run() {
+        tracing::error!("界面运行失败：{e}");
+        ui::fatal_startup(&format!("界面运行失败：{e}"));
+        webdav_mount::mount::shutdown_all();
+        std::process::exit(1);
+    }
+
+    // ---- 收尾 ----
+    webdav_mount::mount::shutdown_all();
+    tracing::info!("程序退出");
+}

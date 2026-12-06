@@ -1,0 +1,20 @@
+# ---- Rust 构建产物 ----
+target/
+**/target/
+
+# ---- 内嵌 WinAppSDK 运行时包 ----
+# 由 app/tools/pack_runtime.py 生成，不是源码。
+# 克隆仓库后需要先跑一次两步构建（见 README）才能得到单 exe。
+app/assets/runtime_bundle.bin
+app/assets/runtime_bundle.txt
+
+# ---- 安装包产物 ----
+dist/
+
+# ---- 编辑器 / 系统杂项 ----
+.vs/
+.idea/
+*.user
+*.suo
+Thumbs.db
+desktop.ini

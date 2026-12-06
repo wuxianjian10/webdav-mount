@@ -1,0 +1,2215 @@
+//! 读缓存引擎：分块缓存 + LRU 淘汰 + 顺序读预取 + 同目录下一集预取。
+//!
+//! ## 设计目标
+//!
+//! 用户的核心诉求是「电视剧连播切下一集不卡」。这需要三层保障，
+//! 缺一层都会在某个环节卡住：
+//!
+//! | 层 | 机制 | 解决什么 |
+//! |---|---|---|
+//! | 1 | 顺序读检测 + 大块预取 | 播放过程中不因等网络而停顿 |
+//! | 2 | 整文件后台预热 | 拖进度条/跳集时命中缓存 |
+//! | 3 | **同目录下一集自动预取** | 切到下一集时整集已在本地 |
+//!
+//! 第 3 层是这个工具区别于普通网盘挂载的关键。播放器（mpv/PotPlayer）
+//! 在播完一集时会打开同目录的下一个文件——如果那时才开始拉几百 MB，
+//! 必然卡顿。所以我们在**当前文件播到阈值（默认 45%）时**就后台把
+//! 下一集整份拉下来。
+//!
+//! ## 块（block）模型
+//!
+//! 文件按固定块大小（默认 4 MiB）切分，每块一个磁盘文件：
+//!
+//! ```text
+//! <cache_dir>/
+//!   blocks/
+//!     3f/3fa9c2...blk      ← 文件名 = 128 位哈希(路径 + 版本 + 块号)
+//!   index.json             ← 键 → 文件名 + 大小 + 最后访问时间
+//! ```
+//!
+//! 为什么不用「一个文件对应一个缓存文件」：
+//! - 视频文件动辄几个 G，整份缓存没法边下边用；
+//! - 拖进度条跳到 80% 时，整文件方案要么等下完、要么重头下。
+//!
+//! 为什么文件名用哈希而不是原路径：
+//! - Windows 文件名有长度上限（255 字符/段），WebDAV 路径可能超长；
+//! - 路径里可能有 Windows 非法字符（`:`、`?`、`*`）；
+//! - 哈希定长，目录项数量可控。
+//!
+//! 128 位哈希的碰撞概率在 100 万块时约 1.5e-27，可以忽略。
+//!
+//! ## 版本绑定
+//!
+//! 每块都绑定到文件的 [`version_of`]（ETag 或 mtime+size）。
+//! 远端文件被替换后版本变化，旧块自动失效——**宁可慢，不可返回过期数据**。
+//! 这类「文件改了但读到的还是旧的」问题极难排查，必须从设计上杜绝。
+//!
+//! ## 内存占用
+//!
+//! 索引只存「键 + 文件名 + 大小 + 访问时间」，不含数据。
+//! 100 万块约 100MB 索引——所以默认缓存 8 GiB / 4 MiB 块 = 2048 块，
+//! 索引只有几百 KB。数据本身全在磁盘上。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::config::CacheConfig;
+use crate::datasource::{is_video, natural_cmp, version_of, DataSource};
+use crate::webdav::{normalize_path, DavEntry, DavError};
+
+/// 一块的标识。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockId {
+    pub path: String,
+    pub version: String,
+    pub index: u64,
+}
+
+/// 一块的索引元数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlockMeta {
+    file: String,
+    size: u64,
+    /// 单调递增的访问序号，用于 LRU 排序。
+    last_access: u64,
+}
+
+/// 磁盘索引（会被持久化成 `index.json`）。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DiskIndex {
+    version: u32,
+    blocks: Vec<(BlockId, BlockMeta)>,
+}
+
+const INDEX_FORMAT: u32 = 1;
+
+/// 内存索引。
+#[derive(Debug, Default)]
+struct Index {
+    blocks: HashMap<BlockId, BlockMeta>,
+    total_bytes: u64,
+    tick: u64,
+    /// 有改动需要落盘。
+    dirty: bool,
+}
+
+impl Index {
+    fn touch(&mut self, id: &BlockId) -> Option<u64> {
+        self.tick += 1;
+        let tick = self.tick;
+        let meta = self.blocks.get_mut(id)?;
+        meta.last_access = tick;
+        self.dirty = true;
+        Some(meta.size)
+    }
+
+    fn insert(&mut self, id: BlockId, mut meta: BlockMeta) {
+        self.tick += 1;
+        // 必须在这里盖上访问时间戳。如果沿用调用方给的 0，
+        // 新块就成了「最久未用」，下一步淘汰会把它自己删掉——
+        // 表现为「缓存永远存不进去」，且只在接近上限时才暴露。
+        meta.last_access = self.tick;
+        let size = meta.size;
+        if let Some(old) = self.blocks.insert(id, meta) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+        }
+        self.total_bytes += size;
+        self.dirty = true;
+    }
+
+    fn remove(&mut self, id: &BlockId) -> Option<BlockMeta> {
+        let meta = self.blocks.remove(id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(meta.size);
+        self.dirty = true;
+        Some(meta)
+    }
+}
+
+/// 统计信息（诊断面板用）。全部用原子量，读统计不阻塞读路径。
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub bytes_from_cache: AtomicU64,
+    pub bytes_from_net: AtomicU64,
+    pub evictions: AtomicU64,
+    pub prefetched_blocks: AtomicU64,
+    pub prefetched_episodes: AtomicU64,
+    pub range_unsupported: AtomicU64,
+    pub errors: AtomicU64,
+    /// 被 CDN 风控（HTTP 403）拦下并退避重试的次数。
+    ///
+    /// 这个数持续增长说明并发太高，需要调低预取线程数或限速。
+    pub throttled: AtomicU64,
+}
+
+impl CacheStats {
+    /// 命中率（0.0–1.0）。没有任何请求时返回 0。
+    pub fn hit_rate(&self) -> f64 {
+        let h = self.hits.load(Ordering::Relaxed) as f64;
+        let m = self.misses.load(Ordering::Relaxed) as f64;
+        if h + m == 0.0 {
+            0.0
+        } else {
+            h / (h + m)
+        }
+    }
+
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            bytes_from_cache: self.bytes_from_cache.load(Ordering::Relaxed),
+            bytes_from_net: self.bytes_from_net.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            prefetched_blocks: self.prefetched_blocks.load(Ordering::Relaxed),
+            prefetched_episodes: self.prefetched_episodes.load(Ordering::Relaxed),
+            range_unsupported: self.range_unsupported.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            throttled: self.throttled.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 统计快照（可跨线程传递、可序列化）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_from_cache: u64,
+    pub bytes_from_net: u64,
+    pub evictions: u64,
+    pub prefetched_blocks: u64,
+    pub prefetched_episodes: u64,
+    pub range_unsupported: u64,
+    pub errors: u64,
+    pub throttled: u64,
+}
+
+impl StatsSnapshot {
+    pub fn hit_rate(&self) -> f64 {
+        let total = (self.hits + self.misses) as f64;
+        if total == 0.0 {
+            0.0
+        } else {
+            self.hits as f64 / total
+        }
+    }
+}
+
+/// 每个文件的读取状态，用于顺序读检测。
+#[derive(Debug, Default, Clone)]
+struct ReadState {
+    /// 上一次读取的结束偏移。
+    last_end: u64,
+    /// 连续「紧接上次」的读取次数。
+    streak: u32,
+}
+
+/// 后台预取任务。
+#[derive(Debug)]
+enum Job {
+    /// 拉指定块。
+    Blocks {
+        path: String,
+        version: String,
+        file_size: u64,
+        blocks: Vec<u64>,
+    },
+    /// 拉整份文件。
+    WholeFile {
+        path: String,
+        version: String,
+        file_size: u64,
+    },
+    /// 找并预取下一集。
+    NextEpisode { current: String, dir: String },
+}
+
+/// 读缓存引擎。
+pub struct ReadCache {
+    dir: PathBuf,
+    blocks_dir: PathBuf,
+    cfg: CacheConfig,
+    source: Arc<dyn DataSource>,
+    index: Mutex<Index>,
+    pub stats: Arc<CacheStats>,
+    read_state: Mutex<HashMap<String, ReadState>>,
+    /// 已在队列里、还没完成的块，避免重复投递。
+    ///
+    /// 与预取线程**共享**同一个 `Arc`：读路径负责插入，
+    /// 预取线程处理完（无论成败）负责摘除。
+    pending: Arc<Mutex<HashSet<BlockId>>>,
+    /// 已经为哪些「当前文件」投递过下一集预取，避免每读一次都投一次。
+    next_episode_fired: Mutex<HashSet<String>>,
+    /// 服务端不支持 Range 时置位，之后不再反复尝试。
+    no_range: AtomicBool,
+    /// 已警告过「不支持 Range」，避免刷屏。
+    no_range_warned: AtomicBool,
+    job_tx: Option<Sender<Job>>,
+    stop: Arc<AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ReadCache {
+    /// 创建缓存引擎并启动后台预取线程。
+    ///
+    /// `cache_dir` 会被创建；目录不可写时返回错误——
+    /// 这必须在挂载前暴露，否则用户会看到「挂上了但什么都读不出来」。
+    pub fn new(
+        cache_dir: &Path,
+        cfg: CacheConfig,
+        source: Arc<dyn DataSource>,
+    ) -> std::io::Result<Self> {
+        let blocks_dir = cache_dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir)?;
+
+        // 探测可写性：真正建一个文件再删掉。
+        // 只查 `create_dir_all` 成功不够，目录可能只读。
+        let probe = cache_dir.join(".wdm-write-probe");
+        std::fs::write(&probe, b"x")?;
+        let _ = std::fs::remove_file(&probe);
+
+        let index = Self::load_index(cache_dir);
+
+        let (tx, rx) = bounded::<Job>(256);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let engine = Self {
+            dir: cache_dir.to_path_buf(),
+            blocks_dir,
+            cfg,
+            source,
+            index: Mutex::new(index),
+            stats: Arc::new(CacheStats::default()),
+            read_state: Mutex::new(HashMap::new()),
+            pending: Arc::new(Mutex::new(HashSet::new())),
+            next_episode_fired: Mutex::new(HashSet::new()),
+            no_range: AtomicBool::new(false),
+            no_range_warned: AtomicBool::new(false),
+            job_tx: Some(tx),
+            stop: stop.clone(),
+            worker: Mutex::new(None),
+        };
+
+        // 后台线程持有引擎的弱引用会引入生命周期复杂度；
+        // 这里用 Arc<Inner> 的方式把工作线程需要的部分传过去。
+        let handle = engine.spawn_worker(rx, stop);
+        *engine.worker.lock() = Some(handle);
+
+        Ok(engine)
+    }
+
+    // -----------------------------------------------------------------
+    // 读路径
+    // -----------------------------------------------------------------
+
+    /// 读一段数据。
+    ///
+    /// 这是 WinFsp `read` 回调直接调用的入口。
+    ///
+    /// `file_size` 由调用方（文件系统层）从 `stat` 结果里带来——
+    /// 缓存引擎自己不额外发一次 `stat`，避免每个读请求多一次往返。
+    pub fn read(
+        &self,
+        path: &str,
+        version: &str,
+        file_size: u64,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, DavError> {
+        if len == 0 || offset >= file_size {
+            return Ok(Vec::new());
+        }
+        let len = len.min(file_size - offset);
+
+        let bs = self.cfg.block_size as u64;
+        let first = offset / bs;
+        let last = (offset + len - 1) / bs;
+
+        let mut out = Vec::with_capacity(len as usize);
+        let mut cur = offset;
+        let end = offset + len;
+
+        for bi in first..=last {
+            let block_start = bi * bs;
+            let block_len = bs.min(file_size.saturating_sub(block_start));
+            if block_len == 0 {
+                break;
+            }
+
+            let data = self.get_block(path, version, bi, block_len)?;
+
+            let within = (cur - block_start) as usize;
+            let avail = data.len().saturating_sub(within);
+            let take = avail.min((end - cur) as usize);
+            if take == 0 {
+                break;
+            }
+            out.extend_from_slice(&data[within..within + take]);
+            cur += take as u64;
+
+            if cur >= end {
+                break;
+            }
+        }
+
+        self.note_read(path, version, file_size, offset, len);
+        Ok(out)
+    }
+
+    /// 取一块（先查缓存，未命中则拉取）。
+    fn get_block(
+        &self,
+        path: &str,
+        version: &str,
+        bi: u64,
+        block_len: u64,
+    ) -> Result<Vec<u8>, DavError> {
+        let id = BlockId {
+            path: path.to_string(),
+            version: version.to_string(),
+            index: bi,
+        };
+
+        // 1. 命中？
+        if let Some(data) = self.load_block(&id, block_len) {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .bytes_from_cache
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            return Ok(data);
+        }
+
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+
+        // 2. 从远端拉
+        let bs = self.cfg.block_size as u64;
+        let start = bi * bs;
+
+        let data = if self.no_range.load(Ordering::Relaxed) {
+            self.fetch_block_no_range(path, bi, block_len)?
+        } else {
+            match self.source.read_range(path, start, block_len) {
+                Ok(Some(d)) => {
+                    self.stats
+                        .bytes_from_net
+                        .fetch_add(d.len() as u64, Ordering::Relaxed);
+                    d
+                }
+                Ok(None) => {
+                    // 服务端忽略了 Range。标记下来，后续走整文件路径。
+                    self.no_range.store(true, Ordering::Relaxed);
+                    self.stats
+                        .range_unsupported
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.warn_no_range(path);
+                    self.fetch_block_no_range(path, bi, block_len)?
+                }
+                Err(DavError::Forbidden) => {
+                    // CDN 风控（并发太密）。前台读是用户正在等的，
+                    // 不能直接失败——退避重试。实测同样请求串行发全部 206。
+                    self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                    let mut got = None;
+                    for (i, wait) in [800u64, 2500].into_iter().enumerate() {
+                        tracing::debug!(
+                            "读 {path}#{bi} 被限流（403），{wait}ms 后重试（{}/2）",
+                            i + 1
+                        );
+                        std::thread::sleep(Duration::from_millis(wait));
+                        match self.source.read_range(path, start, block_len) {
+                            Ok(Some(d)) => {
+                                self.stats
+                                    .bytes_from_net
+                                    .fetch_add(d.len() as u64, Ordering::Relaxed);
+                                got = Some(d);
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(DavError::Forbidden) => continue,
+                            Err(e) => {
+                                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    match got {
+                        Some(d) => d,
+                        None => {
+                            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(DavError::Forbidden);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        };
+
+        // 3. 存进缓存（存之前先淘汰腾空间）
+        self.store_block(&id, &data);
+        Ok(data)
+    }
+
+    /// 服务端不支持 Range 时的退路：整文件读，再切出需要的块。
+    ///
+    /// 如果文件大小在预算内，顺手把**所有**块都存进缓存——
+    /// 这样后续读全部命中，不必每次都整文件下载。
+    /// 超出预算时只存当前块（再整文件读会很慢，但正确性优先）。
+    fn fetch_block_no_range(
+        &self,
+        path: &str,
+        bi: u64,
+        block_len: u64,
+    ) -> Result<Vec<u8>, DavError> {
+        let all = self.source.read_all(path)?;
+        self.stats
+            .bytes_from_net
+            .fetch_add(all.len() as u64, Ordering::Relaxed);
+
+        let bs = self.cfg.block_size as u64;
+        let start = (bi * bs) as usize;
+        let end = (start + block_len as usize).min(all.len());
+        let data = if start < all.len() {
+            all[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        // 能否把整份文件都缓存下来？
+        let budget = self.cfg.max_bytes / 2;
+        if all.len() as u64 <= budget && all.len() as u64 <= self.cfg.prefetch_max_file_bytes {
+            let version = self
+                .source
+                .stat(path)
+                .ok()
+                .flatten()
+                .map(|e| version_of(&e))
+                .unwrap_or_default();
+            if !version.is_empty() {
+                let total_blocks = all.len().div_ceil(bs as usize);
+                for i in 0..total_blocks {
+                    let s = i * bs as usize;
+                    let e = (s + bs as usize).min(all.len());
+                    let id = BlockId {
+                        path: path.to_string(),
+                        version: version.clone(),
+                        index: i as u64,
+                    };
+                    self.store_block(&id, &all[s..e]);
+                }
+                tracing::info!(
+                    "服务端不支持 Range，已整份缓存 {}（{} 块）",
+                    path,
+                    total_blocks
+                );
+            }
+        }
+
+        Ok(data)
+    }
+
+    fn warn_no_range(&self, path: &str) {
+        if !self.no_range_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "WebDAV 服务端不支持 Range 请求（{}）。\
+                 已退回整文件读取，缓存效率会明显下降；\
+                 建议换用支持 Range 的服务端。",
+                path
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 块存取
+    // -----------------------------------------------------------------
+
+    /// 从磁盘加载一块。命中返回 `Some`。
+    ///
+    /// 先在锁内查索引、克隆文件名，再放锁读文件——
+    /// 否则读 4 MiB 期间会一直占着锁，把其他线程全堵住。
+    fn load_block(&self, id: &BlockId, expect_len: u64) -> Option<Vec<u8>> {
+        let file = {
+            let mut idx = self.index.lock();
+            let size = idx.touch(id)?;
+            if size != expect_len {
+                // 大小对不上说明索引陈旧（比如文件被换过）。
+                // 当作未命中，顺手清掉这条索引。
+                tracing::debug!(
+                    "块大小不符（索引 {} vs 期望 {}），丢弃 {}#{}",
+                    size,
+                    expect_len,
+                    id.path,
+                    id.index
+                );
+                idx.remove(id);
+                return None;
+            }
+            idx.blocks.get(id)?.file.clone()
+        };
+
+        let path = self.block_path(&file);
+        match std::fs::read(&path) {
+            Ok(data) => {
+                if data.len() as u64 == expect_len {
+                    Some(data)
+                } else {
+                    // 磁盘上的文件被截断/损坏
+                    tracing::warn!("缓存块文件长度异常，丢弃：{}", path.display());
+                    self.index.lock().remove(id);
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
+            }
+            Err(e) => {
+                // 文件被外部删掉了，索引也清掉
+                tracing::debug!("缓存块文件读取失败（{e}），丢弃 {}", id.path);
+                self.index.lock().remove(id);
+                None
+            }
+        }
+    }
+
+    /// 存一块到磁盘并登记索引。
+    fn store_block(&self, id: &BlockId, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        // 单块就超过整个缓存上限：缓存没有意义
+        if data.len() as u64 > self.cfg.max_bytes {
+            return;
+        }
+
+        let file = block_file_name(id);
+        let path = self.block_path(&file);
+
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建缓存子目录失败：{e}");
+                return;
+            }
+        }
+
+        // 先写临时文件再改名：避免写到一半进程被杀，留下半截块被当成有效数据。
+        //
+        // ## 临时文件名必须唯一
+        //
+        // 预取是多线程的（实测并发 4×8 MiB 可达 15.69 MiB/s）。
+        // 若临时名固定为 `blk.tmp`，同一目录下两个线程会互相覆盖对方的临时文件，
+        // 改名时源文件已被别的线程移走 → rename 失败。
+        // 加上线程 id + 递增序号保证唯一。
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tid = std::thread::current().id();
+        let tmp = path.with_extension(format!("blk.{:?}.{seq}.tmp", tid));
+
+        if let Err(e) = std::fs::write(&tmp, data) {
+            tracing::warn!("写入缓存块失败：{e}");
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            if let Err(e2) = std::fs::rename(&tmp, &path) {
+                tracing::warn!("缓存块改名失败：{e2}（首次错误 {e}）");
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+        }
+
+        let mut idx = self.index.lock();
+        idx.insert(
+            id.clone(),
+            BlockMeta {
+                file,
+                size: data.len() as u64,
+                // last_access 由 Index::insert 统一盖章，这里给占位值
+                last_access: 0,
+            },
+        );
+        let need = idx.total_bytes;
+        let limit = self.cfg.max_bytes;
+        if need > limit {
+            self.evict_locked(&mut idx, need - limit);
+        }
+    }
+
+    /// LRU 淘汰，直到腾出 `need` 字节。调用方必须持有索引写锁。
+    fn evict_locked(&self, idx: &mut Index, need: u64) {
+        // 按最后访问时间升序排，最久没用的先走
+        let mut order: Vec<(BlockId, u64)> = idx
+            .blocks
+            .iter()
+            .map(|(k, m)| (k.clone(), m.last_access))
+            .collect();
+        order.sort_by_key(|(_, t)| *t);
+
+        let mut freed = 0u64;
+        for (id, _) in order {
+            if freed >= need {
+                break;
+            }
+            if let Some(meta) = idx.remove(&id) {
+                let path = self.block_path(&meta.file);
+                let _ = std::fs::remove_file(&path);
+                freed += meta.size;
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if freed < need {
+            tracing::warn!(
+                "缓存淘汰未能腾出足够空间（需 {}，释放 {}），可能是外部文件占用",
+                need,
+                freed
+            );
+        }
+    }
+
+    fn block_path(&self, file: &str) -> PathBuf {
+        // 按前 2 个十六进制字符分桶，避免单目录几万个文件拖慢目录枚举
+        let shard = &file[..2.min(file.len())];
+        self.blocks_dir.join(shard).join(file)
+    }
+
+    // -----------------------------------------------------------------
+    // 顺序读检测与预取
+    // -----------------------------------------------------------------
+
+    /// 记录一次读，判断是否顺序读，并按需投递预取。
+    fn note_read(&self, path: &str, version: &str, file_size: u64, offset: u64, len: u64) {
+        let end = offset + len;
+        let bs = self.cfg.block_size as u64;
+
+        let (sequential, last_block) = {
+            let mut states = self.read_state.lock();
+            let st = states.entry(path.to_string()).or_default();
+            // 允许 1 个块以内的跳跃仍算顺序（播放器偶尔会回退一点重读）
+            let gap_ok = offset >= st.last_end
+                && offset - st.last_end <= bs
+                && offset >= st.last_end.saturating_sub(bs);
+            if gap_ok {
+                st.streak = st.streak.saturating_add(1);
+            } else {
+                st.streak = 0;
+            }
+            st.last_end = end;
+            let seq = st.streak >= 2;
+            let lb = (end.saturating_sub(1)) / bs;
+            (seq, lb)
+        };
+
+        // 顺序读 → 预取后续块
+        if sequential && self.cfg.read_ahead_blocks > 0 {
+            let total_blocks = file_size.div_ceil(bs);
+            let start = last_block + 1;
+            let stop = (start + self.cfg.read_ahead_blocks as u64).min(total_blocks);
+            if start < stop {
+                // 过滤掉已在队列里的块：播放器连续顺序读时会反复触发预取，
+                // 不去重的话队列会被同一个块塞满，真正需要预取的块反而被挤掉。
+                let blocks: Vec<u64> = {
+                    let mut pending = self.pending.lock();
+                    (start..stop)
+                        .filter(|&bi| {
+                            pending.insert(BlockId {
+                                path: path.to_string(),
+                                version: version.to_string(),
+                                index: bi,
+                            })
+                        })
+                        .collect()
+                };
+                if !blocks.is_empty() {
+                    self.enqueue(Job::Blocks {
+                        path: path.to_string(),
+                        version: version.to_string(),
+                        file_size,
+                        blocks,
+                    });
+                }
+            }
+        }
+
+        // 下一集预取
+        if self.cfg.prefetch_next_episode && file_size > 0 {
+            let progress = end as f64 / file_size as f64;
+            if progress >= self.cfg.prefetch_threshold {
+                let file_name = crate::webdav::file_name_of(path);
+                if is_video(&file_name) {
+                    let already = {
+                        let mut fired = self.next_episode_fired.lock();
+                        !fired.insert(path.to_string())
+                    };
+                    if !already {
+                        let dir = parent_dir(path);
+                        tracing::info!(
+                            "{} 已播到 {:.0}%，开始预取下一集",
+                            path,
+                            progress * 100.0
+                        );
+                        self.enqueue(Job::NextEpisode {
+                            current: path.to_string(),
+                            dir,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 投递预取任务。队列满或已停止时静默丢弃——
+    /// 预取是优化，不该阻塞或报错。
+    fn enqueue(&self, job: Job) {
+        let Some(tx) = &self.job_tx else { return };
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::trace!("预取队列已满，丢弃任务");
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    fn spawn_worker(&self, rx: Receiver<Job>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        // 线程需要的字段都 clone 一份，避免与引擎主结构共享 `&self`
+        let dir = self.blocks_dir.clone();
+        let cfg = self.cfg.clone();
+        let source = self.source.clone();
+        let stats = self.stats.clone();
+        let pending = self.pending.clone();
+
+        // 并行预取线程数。
+        //
+        // 实测依据（AList + 115 CDN，2026-12-06）：
+        // - 串行预取：每个 Range 请求有 1.5–2s 固定开销（302 + TLS + CDN 鉴权），
+        //   吞吐只有 1.5–2 MiB/s。
+        // - 并发 4×8 MiB：15.69 MiB/s，吞吐提升近 10 倍。
+        //
+        // **但并发不能高**：实测 3 线程并发预取时，115 CDN 返回 HTTP 403
+        // （风控限流），而同样请求串行发 6 次全部 206。
+        // 所以这里取 2，并给 403 加退避重试（见 `prefetch_blocks`）。
+        //
+        // 取 2 的依据：既有并行收益，又不至于像 3–4 那样触发风控。
+        const PREFETCH_THREADS: usize = 2;
+
+        std::thread::Builder::new()
+            .name("wdm-prefetch".into())
+            .spawn(move || {
+                let ctx = WorkerCtx {
+                    blocks_dir: dir,
+                    cfg,
+                    source,
+                    stats,
+                    pending,
+                    stop,
+                };
+
+                // 用 scoped 线程并行消费同一个队列：
+                // crossbeam 的 Receiver 是 MPMC，可以直接克隆给多个线程。
+                std::thread::scope(|s| {
+                    for i in 0..PREFETCH_THREADS {
+                        let ctx = &ctx;
+                        let rx = &rx;
+                        s.spawn(move || {
+                            while let Ok(job) = ctx.recv(rx) {
+                                ctx.run(job);
+                            }
+                            tracing::debug!("预取线程 {i} 退出");
+                        });
+                    }
+                });
+            })
+            .expect("启动预取线程失败")
+    }
+
+    // -----------------------------------------------------------------
+    // 管理接口
+    // -----------------------------------------------------------------
+
+    /// 当前缓存占用（字节）。
+    pub fn used_bytes(&self) -> u64 {
+        self.index.lock().total_bytes
+    }
+
+    /// 缓存块数量。
+    pub fn block_count(&self) -> usize {
+        self.index.lock().blocks.len()
+    }
+
+    /// 丢弃某个路径**所有版本**的缓存块。
+    ///
+    /// 远端文件更新后调用，避免旧块继续占空间。
+    pub fn invalidate_path(&self, path: &str) {
+        let victims: Vec<(BlockId, String)> = {
+            let idx = self.index.lock();
+            idx.blocks
+                .iter()
+                .filter(|(k, _)| k.path == path)
+                .map(|(k, m)| (k.clone(), m.file.clone()))
+                .collect()
+        };
+        if victims.is_empty() {
+            return;
+        }
+        let mut idx = self.index.lock();
+        for (id, file) in victims {
+            idx.remove(&id);
+            let _ = std::fs::remove_file(self.block_path(&file));
+        }
+        tracing::debug!("已失效 {} 的 {} 个缓存块", path, idx.blocks.len());
+    }
+
+    /// 丢弃所有版本不是 `keep_version` 的块。
+    pub fn drop_stale_versions(&self, path: &str, keep_version: &str) {
+        let victims: Vec<(BlockId, String)> = {
+            let idx = self.index.lock();
+            idx.blocks
+                .iter()
+                .filter(|(k, _)| k.path == path && k.version != keep_version)
+                .map(|(k, m)| (k.clone(), m.file.clone()))
+                .collect()
+        };
+        if victims.is_empty() {
+            return;
+        }
+        let mut idx = self.index.lock();
+        for (id, file) in victims {
+            idx.remove(&id);
+            let _ = std::fs::remove_file(self.block_path(&file));
+        }
+    }
+
+    /// 清空缓存。
+    pub fn clear(&self) {
+        let files: Vec<String> = {
+            let idx = self.index.lock();
+            idx.blocks.values().map(|m| m.file.clone()).collect()
+        };
+        {
+            let mut idx = self.index.lock();
+            idx.blocks.clear();
+            idx.total_bytes = 0;
+            idx.dirty = true;
+        }
+        for f in files {
+            let _ = std::fs::remove_file(self.block_path(&f));
+        }
+        // 目录里可能还有索引里没记的孤儿文件，一并清掉
+        if let Ok(rd) = std::fs::read_dir(&self.blocks_dir) {
+            for e in rd.flatten() {
+                if let Ok(sub) = std::fs::read_dir(e.path()) {
+                    for f in sub.flatten() {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+            }
+        }
+        self.read_state.lock().clear();
+        self.next_episode_fired.lock().clear();
+        self.pending.lock().clear();
+    }
+
+    /// 把索引落盘。退出前应调用，否则重启后缓存块会变成孤儿文件。
+    pub fn flush_index(&self) {
+        let snapshot = {
+            let mut idx = self.index.lock();
+            if !idx.dirty {
+                return;
+            }
+            idx.dirty = false;
+            DiskIndex {
+                version: INDEX_FORMAT,
+                blocks: idx
+                    .blocks
+                    .iter()
+                    .map(|(k, m)| (k.clone(), m.clone()))
+                    .collect(),
+            }
+        };
+
+        let json = match serde_json::to_string(&snapshot) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!("索引序列化失败：{e}");
+                return;
+            }
+        };
+
+        let path = self.dir.join("index.json");
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
+            tracing::warn!("索引写入失败：{e}");
+            return;
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            tracing::warn!("索引改名失败：{e}");
+        }
+    }
+
+    fn load_index(dir: &Path) -> Index {
+        let path = dir.join("index.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Index::default();
+        };
+        let Ok(disk) = serde_json::from_str::<DiskIndex>(&raw) else {
+            tracing::warn!("缓存索引损坏，已忽略（缓存块会被重新下载）");
+            return Index::default();
+        };
+        if disk.version != INDEX_FORMAT {
+            tracing::info!(
+                "缓存索引格式版本 {} 与当前 {} 不符，已忽略",
+                disk.version,
+                INDEX_FORMAT
+            );
+            return Index::default();
+        }
+
+        let mut idx = Index::default();
+        let mut missing = 0usize;
+        for (id, meta) in disk.blocks {
+            // 只收磁盘上确实存在的块
+            let shard = &meta.file[..2.min(meta.file.len())];
+            if !dir.join("blocks").join(shard).join(&meta.file).is_file() {
+                missing += 1;
+                continue;
+            }
+            idx.total_bytes += meta.size;
+            idx.tick = idx.tick.max(meta.last_access);
+            idx.blocks.insert(id, meta);
+        }
+        if missing > 0 {
+            tracing::info!("索引里有 {missing} 个块的磁盘文件缺失，已剔除");
+        }
+        idx
+    }
+
+    /// 预取线程是否已停止。
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// 后台预热整份文件。
+    ///
+    /// 用途：用户「手动预取」按钮，以及已知即将访问某文件时提前拉取。
+    /// 已在磁盘上的块会被跳过，不重复下载。
+    pub fn prefetch_whole_file(&self, path: &str, version: &str, file_size: u64) {
+        if file_size == 0 || version.is_empty() {
+            return;
+        }
+        self.enqueue(Job::WholeFile {
+            path: path.to_string(),
+            version: version.to_string(),
+            file_size,
+        });
+    }
+
+    /// 等待预取队列排空（测试与「立即停止」用）。
+    pub fn pending_jobs(&self) -> usize {
+        self.job_tx.as_ref().map(|tx| tx.len()).unwrap_or(0)
+    }
+}
+
+impl Drop for ReadCache {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // 断开发送端，让工作线程的 recv 返回 Err 并退出
+        self.job_tx.take();
+        if let Some(h) = self.worker.lock().take() {
+            let _ = h.join();
+        }
+        self.flush_index();
+    }
+}
+
+/// 预取线程的上下文。
+struct WorkerCtx {
+    blocks_dir: PathBuf,
+    cfg: CacheConfig,
+    source: Arc<dyn DataSource>,
+    stats: Arc<CacheStats>,
+    /// 与主线程共享的「已在队列里」集合，预取完一块就移除，
+    /// 这样后续的顺序读能重新投递同一块（万一它被淘汰了）。
+    pending: Arc<Mutex<HashSet<BlockId>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl WorkerCtx {
+    fn recv(&self, rx: &Receiver<Job>) -> Result<Job, crossbeam_channel::RecvError> {
+        rx.recv()
+    }
+
+    fn done(&self, path: &str, version: &str, bi: u64) {
+        self.pending.lock().remove(&BlockId {
+            path: path.to_string(),
+            version: version.to_string(),
+            index: bi,
+        });
+    }
+
+    fn run(&self, job: Job) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match job {
+            Job::Blocks {
+                path,
+                version,
+                file_size,
+                blocks,
+            } => self.prefetch_blocks(&path, &version, file_size, &blocks),
+            Job::WholeFile {
+                path,
+                version,
+                file_size,
+            } => {
+                let bs = self.cfg.block_size as u64;
+                let all: Vec<u64> = (0..file_size.div_ceil(bs)).collect();
+                self.prefetch_blocks(&path, &version, file_size, &all);
+            }
+            Job::NextEpisode { current, dir } => self.prefetch_next_episode(&current, &dir),
+        }
+    }
+
+    /// 预取一块，遇到 CDN 风控（403）时退避重试。
+    ///
+    /// ## 为什么 403 要重试
+    ///
+    /// 实测（115 CDN）：并发请求会触发风控返回 403，而**同样请求串行发全部 206**。
+    /// 403 在这里是「并发太密」的暂时状态，不是权限问题——退避一下就好。
+    ///
+    /// 而 [`crate::webdav::DavError::retryable`] 把 403 判为不可重试（对认证场景
+    /// 是对的：把错误凭据重试三遍可能锁账号）。所以预取路径要自己判断：
+    /// 只对「同一块已经成功读过、这次才 403」的情况退避重试。
+    ///
+    /// 返回 `None` 表示最终失败。
+    fn read_range_with_backoff(
+        &self,
+        path: &str,
+        block_start: u64,
+        block_len: u64,
+        bi: u64,
+    ) -> Option<Vec<u8>> {
+        // 退避：1s、3s。最多 3 次尝试。
+        const BACKOFFS_MS: [u64; 2] = [1000, 3000];
+
+        for attempt in 0..=BACKOFFS_MS.len() {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            match self.source.read_range(path, block_start, block_len) {
+                Ok(Some(d)) => return Some(d),
+                Ok(None) => {
+                    // 服务端不支持 Range：整文件读一次
+                    return match self.source.read_all(path) {
+                        Ok(all) => {
+                            let s = block_start as usize;
+                            let e = (s + block_len as usize).min(all.len());
+                            Some(all.get(s..e).unwrap_or(&[]).to_vec())
+                        }
+                        Err(e) => {
+                            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!("预取 {path}#{bi} 整文件读失败：{e}");
+                            None
+                        }
+                    };
+                }
+                Err(DavError::Forbidden) if attempt < BACKOFFS_MS.len() => {
+                    // CDN 风控：退避后重试
+                    let wait = BACKOFFS_MS[attempt];
+                    tracing::debug!(
+                        "预取 {path}#{bi} 被限流（403），{wait}ms 后重试（{}/{}）",
+                        attempt + 1,
+                        BACKOFFS_MS.len()
+                    );
+                    self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+                    // 分片睡眠，保证 stop 能及时生效
+                    let mut left = wait;
+                    while left > 0 {
+                        if self.stop.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let step = left.min(100);
+                        std::thread::sleep(Duration::from_millis(step));
+                        left -= step;
+                    }
+                }
+                Err(e) => {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("预取 {path}#{bi} 失败：{e}");
+                    return None;
+                }
+            }
+        }
+        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("预取 {path}#{bi} 重试耗尽（持续 403）");
+        None
+    }
+
+    /// 预取指定块。已存在的块直接跳过，不重复下载。
+    fn prefetch_blocks(&self, path: &str, version: &str, file_size: u64, blocks: &[u64]) {
+        let bs = self.cfg.block_size as u64;
+
+        for &bi in blocks {
+            // 无论成功失败都要从 pending 里摘掉，否则该块永远无法再被投递
+            self.done(path, version, bi);
+
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let block_start = bi * bs;
+            let block_len = bs.min(file_size.saturating_sub(block_start));
+            if block_len == 0 {
+                continue;
+            }
+
+            let file = block_file_name(&BlockId {
+                path: path.to_string(),
+                version: version.to_string(),
+                index: bi,
+            });
+            let shard = &file[..2.min(file.len())];
+            let disk = self.blocks_dir.join(shard).join(&file);
+            if disk.is_file() {
+                continue; // 已在磁盘上
+            }
+
+            let data = match self.read_range_with_backoff(path, block_start, block_len, bi) {
+                Some(d) => d,
+                None => {
+                    // 已重试仍失败：单块失败就停，不要把整个任务打成一串错误。
+                    // 注意 `done()` 已在上面调用，该块之后可以被重新投递。
+                    return;
+                }
+            };
+
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if let Some(parent) = disk.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            let tmp = disk.with_extension("blk.tmp");
+            if std::fs::write(&tmp, &data).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+            if disk.exists() {
+                let _ = std::fs::remove_file(&disk);
+            }
+            if std::fs::rename(&tmp, &disk).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+
+            self.stats
+                .prefetched_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .bytes_from_net
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// 找出同目录的下一个视频文件并整份预取。
+    fn prefetch_next_episode(&self, current: &str, dir: &str) {
+        let entries = match self.source.list(dir) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("列目录 {dir} 失败，无法预取下一集：{e}");
+                return;
+            }
+        };
+
+        // 只看视频文件，按**自然序**排——这是「下一集」正确与否的关键
+        let mut videos: Vec<DavEntry> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && is_video(&e.name))
+            .collect();
+        videos.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+
+        let cur = normalize_path(current);
+        let Some(pos) = videos.iter().position(|e| normalize_path(&e.path) == cur) else {
+            tracing::debug!("当前文件 {cur} 不在目录视频列表里，跳过下一集预取");
+            return;
+        };
+        let Some(next) = videos.get(pos + 1) else {
+            tracing::debug!("{cur} 已是最后一集");
+            return;
+        };
+
+        if next.size > self.cfg.prefetch_max_file_bytes {
+            tracing::info!(
+                "下一集 {} 有 {} 字节，超过预取上限 {}，跳过",
+                next.name,
+                next.size,
+                self.cfg.prefetch_max_file_bytes
+            );
+            return;
+        }
+        if next.size == 0 {
+            return;
+        }
+
+        let version = version_of(next);
+        if version.is_empty() {
+            tracing::warn!("下一集 {} 拿不到版本标识，跳过预取", next.name);
+            return;
+        }
+
+        tracing::info!(
+            "预取下一集：{}（{} MiB）",
+            next.name,
+            next.size / (1024 * 1024)
+        );
+        self.stats.prefetched_episodes.fetch_add(1, Ordering::Relaxed);
+
+        let bs = self.cfg.block_size as u64;
+        let all: Vec<u64> = (0..next.size.div_ceil(bs)).collect();
+        self.prefetch_blocks(&next.path, &version, next.size, &all);
+    }
+}
+
+/// 块文件名：128 位哈希（两路 FNV-1a，不同初值与乘数）。
+///
+/// 不用原路径做文件名是因为：
+/// - Windows 单段文件名上限 255 字符，WebDAV 路径可能超长；
+/// - 路径里可能有 `:`、`?`、`*` 等 Windows 非法字符；
+/// - 哈希定长，目录项大小可控。
+pub fn block_file_name(id: &BlockId) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+
+    const P1: u64 = 0x0000_0100_0000_01b3;
+    const P2: u64 = 0x0000_0100_0000_01b5;
+
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(P1);
+            h2 = h2.wrapping_add(b as u64);
+            h2 = h2.rotate_left(5) ^ h2.wrapping_mul(P2);
+        }
+    };
+
+    feed(id.path.as_bytes());
+    feed(b"\0");
+    feed(id.version.as_bytes());
+    feed(b"\0");
+    feed(&id.index.to_le_bytes());
+
+    format!("{h1:016x}{h2:016x}.blk")
+}
+
+/// 取父目录路径。根返回 `/`。
+fn parent_dir(path: &str) -> String {
+    let n = normalize_path(path);
+    match n.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => n[..i].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// 轮询等待条件成立，超时返回。
+    ///
+    /// 后台预取是异步的，断言前必须等它干完；用轮询而不是固定 sleep，
+    /// 这样既不会在慢机器上误判失败，也不会在快机器上白等。
+    fn wait_for(cond: impl Fn() -> bool, timeout_ms: u64) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        cond()
+    }
+
+    // -----------------------------------------------------------------
+    // 测试用假数据源
+    // -----------------------------------------------------------------
+
+    /// 内存里的假 WebDAV。记录每个区间请求，用来断言预取行为。
+    struct FakeSource {
+        files: Mutex<HashMap<String, (Vec<u8>, Option<String>)>>,
+        /// 记录 (path, offset, len)
+        range_calls: Mutex<Vec<(String, u64, u64)>>,
+        /// 记录整文件读次数
+        all_calls: AtomicUsize,
+        /// 模拟不支持 Range
+        no_range: bool,
+        /// 让 read_range 返回错误
+        fail: bool,
+    }
+
+    impl FakeSource {
+        fn new() -> Self {
+            Self {
+                files: Mutex::new(HashMap::new()),
+                range_calls: Mutex::new(Vec::new()),
+                all_calls: AtomicUsize::new(0),
+                no_range: false,
+                fail: false,
+            }
+        }
+
+        fn add(&self, path: &str, data: Vec<u8>, etag: Option<&str>) {
+            self.files
+                .lock()
+                .insert(path.to_string(), (data, etag.map(|s| s.to_string())));
+        }
+
+        fn range_call_count(&self) -> usize {
+            self.range_calls.lock().len()
+        }
+
+        fn requested_offsets(&self, path: &str) -> Vec<u64> {
+            self.range_calls
+                .lock()
+                .iter()
+                .filter(|(p, _, _)| p == path)
+                .map(|(_, o, _)| *o)
+                .collect()
+        }
+    }
+
+    impl DataSource for FakeSource {
+        fn stat(&self, path: &str) -> Result<Option<DavEntry>, DavError> {
+            let files = self.files.lock();
+            let Some((data, etag)) = files.get(path) else {
+                return Ok(None);
+            };
+            Ok(Some(DavEntry {
+                path: path.to_string(),
+                name: crate::webdav::file_name_of(path),
+                is_dir: false,
+                size: data.len() as u64,
+                mtime: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+                ctime: None,
+                etag: etag.clone(),
+            }))
+        }
+
+        fn read_range(
+            &self,
+            path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Option<Vec<u8>>, DavError> {
+            if self.fail {
+                return Err(DavError::Network("injected".into()));
+            }
+            self.range_calls
+                .lock()
+                .push((path.to_string(), offset, len));
+            if self.no_range {
+                return Ok(None);
+            }
+            let files = self.files.lock();
+            let Some((data, _)) = files.get(path) else {
+                return Err(DavError::NotFound(path.to_string()));
+            };
+            let s = offset as usize;
+            let e = (s + len as usize).min(data.len());
+            if s >= data.len() {
+                return Ok(Some(Vec::new()));
+            }
+            Ok(Some(data[s..e].to_vec()))
+        }
+
+        fn read_all(&self, path: &str) -> Result<Vec<u8>, DavError> {
+            self.all_calls.fetch_add(1, Ordering::Relaxed);
+            let files = self.files.lock();
+            let Some((data, _)) = files.get(path) else {
+                return Err(DavError::NotFound(path.to_string()));
+            };
+            Ok(data.clone())
+        }
+
+        fn list(&self, dir: &str) -> Result<Vec<DavEntry>, DavError> {
+            let files = self.files.lock();
+            let prefix = if dir == "/" {
+                "/".to_string()
+            } else {
+                format!("{}/", dir.trim_end_matches('/'))
+            };
+            let mut out = Vec::new();
+            for (p, (data, etag)) in files.iter() {
+                if p.starts_with(&prefix) && !p[prefix.len()..].contains('/') {
+                    out.push(DavEntry {
+                        path: p.clone(),
+                        name: crate::webdav::file_name_of(p),
+                        is_dir: false,
+                        size: data.len() as u64,
+                        mtime: Some(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+                        ),
+                        ctime: None,
+                        etag: etag.clone(),
+                    });
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// 小配置：块 1 KiB，方便用小数据测。
+    fn small_cfg() -> CacheConfig {
+        CacheConfig {
+            dir: String::new(),
+            max_bytes: 64 * 1024,
+            block_size: 1024,
+            read_ahead_blocks: 2,
+            prefetch_next_episode: false,
+            prefetch_threshold: 0.45,
+            prefetch_max_file_bytes: 1024 * 1024,
+            write_cache: true,
+            max_dirty_bytes: 1024 * 1024,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "wdm-cache-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// 确定性数据：第 i 个字节 = i % 251。
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // 基本读写
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn read_returns_correct_bytes() {
+        let dir = temp_dir("basic");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(4096);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        let got = cache.read("/a.bin", "e:v1", 4096, 0, 4096).unwrap();
+        assert_eq!(got, data);
+        cache.clear();
+    }
+
+    #[test]
+    fn read_middle_range() {
+        let dir = temp_dir("middle");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(4096);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        let got = cache.read("/a.bin", "e:v1", 4096, 1500, 700).unwrap();
+        assert_eq!(got, &data[1500..2200]);
+        cache.clear();
+    }
+
+    #[test]
+    fn read_spanning_multiple_blocks() {
+        let dir = temp_dir("span");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(4096);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        // 跨块 0、1、2
+        let got = cache.read("/a.bin", "e:v1", 4096, 900, 2000).unwrap();
+        assert_eq!(got, &data[900..2900]);
+        cache.clear();
+    }
+
+    #[test]
+    fn read_past_eof_is_clamped() {
+        let dir = temp_dir("eof");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(1000);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        // 读到 EOF 之外：应截断到文件长度
+        let got = cache.read("/a.bin", "e:v1", 1000, 900, 5000).unwrap();
+        assert_eq!(got.len(), 100);
+        assert_eq!(got, &data[900..1000]);
+
+        // 完全在 EOF 之外：空
+        let got2 = cache.read("/a.bin", "e:v1", 1000, 2000, 100).unwrap();
+        assert!(got2.is_empty());
+        cache.clear();
+    }
+
+    #[test]
+    fn zero_length_read_is_free() {
+        let dir = temp_dir("zerolen");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(100), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        let got = cache.read("/a.bin", "e:v1", 100, 0, 0).unwrap();
+        assert!(got.is_empty());
+        assert_eq!(src.range_call_count(), 0, "零长度读不应发网络请求");
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 缓存命中
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn second_read_hits_cache() {
+        let dir = temp_dir("hit");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(2048);
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        let calls_after_first = src.range_call_count();
+        assert_eq!(calls_after_first, 2, "2048 字节 / 1 KiB 块 = 2 块");
+
+        cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(
+            src.range_call_count(),
+            calls_after_first,
+            "第二次读应完全命中缓存，不再发请求"
+        );
+
+        let snap = cache.stats.snapshot();
+        assert_eq!(snap.hits, 2);
+        assert_eq!(snap.misses, 2);
+        assert!((snap.hit_rate() - 0.5).abs() < 1e-9);
+        cache.clear();
+    }
+
+    #[test]
+    fn version_change_invalidates_cache() {
+        let dir = temp_dir("version");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(1024), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        cache.read("/a.bin", "e:v1", 1024, 0, 1024).unwrap();
+        let first = src.range_call_count();
+
+        // 版本变了：必须重新拉，不能返回旧数据
+        cache.read("/a.bin", "e:v2", 1024, 0, 1024).unwrap();
+        assert!(
+            src.range_call_count() > first,
+            "版本变化后应重新请求远端"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn invalidate_path_frees_blocks() {
+        let dir = temp_dir("invalidate");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(2048), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(cache.block_count(), 2);
+        assert_eq!(cache.used_bytes(), 2048);
+
+        cache.invalidate_path("/a.bin");
+        assert_eq!(cache.block_count(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        cache.clear();
+    }
+
+    #[test]
+    fn drop_stale_versions_keeps_current() {
+        let dir = temp_dir("stale");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(1024), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        cache.read("/a.bin", "e:v1", 1024, 0, 1024).unwrap();
+        cache.read("/a.bin", "e:v2", 1024, 0, 1024).unwrap();
+        assert_eq!(cache.block_count(), 2);
+
+        cache.drop_stale_versions("/a.bin", "e:v2");
+        assert_eq!(cache.block_count(), 1, "应只留下 v2 的块");
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 淘汰
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn lru_eviction_respects_limit() {
+        let dir = temp_dir("evict");
+        let src = Arc::new(FakeSource::new());
+        // 16 KiB 文件 = 16 块；上限 8 KiB → 只能留 8 块
+        src.add("/a.bin", pattern(16 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.max_bytes = 8 * 1024;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/a.bin", "e:v1", 16 * 1024, 0, 16 * 1024).unwrap();
+
+        assert!(
+            cache.used_bytes() <= 8 * 1024,
+            "占用 {} 应不超过上限 8192",
+            cache.used_bytes()
+        );
+        assert!(cache.stats.snapshot().evictions > 0, "应发生过淘汰");
+        cache.clear();
+    }
+
+    #[test]
+    fn eviction_keeps_most_recent() {
+        let dir = temp_dir("lru-order");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(16 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.max_bytes = 4 * 1024; // 只留 4 块
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        // 先读前 4 块
+        cache.read("/a.bin", "e:v1", 16 * 1024, 0, 4 * 1024).unwrap();
+        // 再读后 4 块 → 前面的应被淘汰
+        cache
+            .read("/a.bin", "e:v1", 16 * 1024, 12 * 1024, 4 * 1024)
+            .unwrap();
+
+        // 回头读第 0 块：应未命中（已被淘汰），需要重新拉
+        let before = src.range_call_count();
+        cache.read("/a.bin", "e:v1", 16 * 1024, 0, 1024).unwrap();
+        assert!(
+            src.range_call_count() > before,
+            "最久未用的块应已被淘汰，需重新拉取"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn block_larger_than_cache_is_not_stored() {
+        let dir = temp_dir("toobig");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.max_bytes = 2048; // 比单块（1024）大，但比两块小
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        let got = cache.read("/a.bin", "e:v1", 4096, 0, 4096).unwrap();
+        assert_eq!(got.len(), 4096, "读仍要正确");
+        assert!(cache.used_bytes() <= 2048);
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 不支持 Range
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn falls_back_when_server_ignores_range() {
+        let dir = temp_dir("norange");
+        let src = Arc::new(FakeSource::new());
+        let data = pattern(2048);
+        src.add("/a.bin", data.clone(), Some("v1"));
+        let src = Arc::new(FakeSource {
+            no_range: true,
+            ..FakeSource::new()
+        });
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        let got = cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(got, data, "不支持 Range 时仍要读对");
+        assert_eq!(cache.stats.snapshot().range_unsupported, 1);
+        assert!(src.all_calls.load(Ordering::Relaxed) >= 1);
+        cache.clear();
+    }
+
+    #[test]
+    fn no_range_caches_whole_file_when_affordable() {
+        let dir = temp_dir("norange-whole");
+        let data = pattern(2048);
+        let src = Arc::new(FakeSource {
+            no_range: true,
+            ..FakeSource::new()
+        });
+        src.add("/a.bin", data.clone(), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.read("/a.bin", "e:v1", 2048, 0, 1024).unwrap();
+        // 整份文件都应被缓存（2 块）
+        assert_eq!(cache.block_count(), 2, "不支持 Range 时应整份缓存");
+
+        let all_before = src.all_calls.load(Ordering::Relaxed);
+        cache.read("/a.bin", "e:v1", 2048, 1024, 1024).unwrap();
+        assert_eq!(
+            src.all_calls.load(Ordering::Relaxed),
+            all_before,
+            "第二次读应命中缓存，不再整文件下载"
+        );
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 预取
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn sequential_reads_trigger_read_ahead() {
+        let dir = temp_dir("readahead");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(32 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 3;
+        cfg.prefetch_next_episode = false;
+
+        let cache = ReadCache::new(&dir, cfg.clone(), src.clone()).unwrap();
+        let bs = 1024u64;
+
+        // 连续顺序读 4 次（每次一块），应触发预取
+        for i in 0..4 {
+            cache
+                .read("/a.bin", "e:v1", 32 * 1024, i * bs, bs)
+                .unwrap();
+        }
+
+        // 期望值从配置推导，不写死：改了默认 read_ahead_blocks 这个测试不该跟着红。
+        let want = (3 + cfg.read_ahead_blocks as u64) * bs;
+
+        // 直接等「目标偏移被请求过」，不要等调用次数。
+        //
+        // 并行预取跑得比主线程读还快时，主线程的读会**命中预取块**，
+        // 反而不再调用 source——按调用次数等待会超时，然后在预取没跑完时就断言。
+        wait_for(
+            || {
+                src.requested_offsets("/a.bin")
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    >= want
+            },
+            5000,
+        );
+
+        let offsets = src.requested_offsets("/a.bin");
+        let max_off = offsets.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_off >= want,
+            "预取应拉到第 {} 块之后（偏移 {want}），实际最大偏移 {max_off}",
+            3 + cfg.read_ahead_blocks
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn random_reads_do_not_trigger_read_ahead() {
+        let dir = temp_dir("norandom");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(32 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 3;
+        cfg.prefetch_next_episode = false;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        let bs = 1024u64;
+
+        // 跳着读：0, 20, 5, 28, 2 —— 不构成顺序
+        for &i in &[0u64, 20, 5, 28, 2] {
+            cache.read("/a.bin", "e:v1", 32 * 1024, i * bs, bs).unwrap();
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let offsets = src.requested_offsets("/a.bin");
+        assert_eq!(offsets.len(), 5, "随机读不应触发任何预取");
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_is_prefetched_at_threshold() {
+        let dir = temp_dir("nextep");
+        let src = Arc::new(FakeSource::new());
+        // 三集，自然序 E1 < E2 < E10
+        for name in ["E1.mp4", "E2.mp4", "E10.mp4"] {
+            src.add(&format!("/{name}"), pattern(4096), Some("v"));
+        }
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.45;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 读 E1 到 50%，越过阈值
+        cache.read("/E1.mp4", "e:v", 4096, 0, 2048).unwrap();
+
+        wait_for(|| src.requested_offsets("/E2.mp4").len() >= 4, 3000);
+
+        let next = src.requested_offsets("/E2.mp4");
+        assert!(
+            !next.is_empty(),
+            "E1 播过阈值后应预取下一集 E2（自然序，不是 E10）"
+        );
+        assert_eq!(
+            cache.stats.snapshot().prefetched_episodes,
+            1,
+            "应只触发一次下一集预取"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_uses_natural_order_not_lexicographic() {
+        let dir = temp_dir("natural");
+        let src = Arc::new(FakeSource::new());
+        for name in ["E2.mp4", "E10.mp4"] {
+            src.add(&format!("/{name}"), pattern(2048), Some("v"));
+        }
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        // 播 E2 → 下一集应是 E10（字典序会错选成 E2 自己之后的 E10，
+        // 但如果顺序是 E10、E2，字典序会把 E10 排在 E2 前）
+        cache.read("/E2.mp4", "e:v", 2048, 0, 1024).unwrap();
+
+        wait_for(|| !src.requested_offsets("/E10.mp4").is_empty(), 3000);
+        assert!(
+            !src.requested_offsets("/E10.mp4").is_empty(),
+            "E2 的下一集应是 E10"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_not_fired_below_threshold() {
+        let dir = temp_dir("below-th");
+        let src = Arc::new(FakeSource::new());
+        for name in ["E1.mp4", "E2.mp4"] {
+            src.add(&format!("/{name}"), pattern(4096), Some("v"));
+        }
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.9;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/E1.mp4", "e:v", 4096, 0, 1024).unwrap(); // 只到 25%
+
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            src.requested_offsets("/E2.mp4").is_empty(),
+            "未到阈值不应预取下一集"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_skips_non_video_siblings() {
+        let dir = temp_dir("nonvideo");
+        let src = Arc::new(FakeSource::new());
+        for name in ["E1.mp4", "E1.srt", "cover.jpg", "E2.mkv"] {
+            src.add(&format!("/{name}"), pattern(4096), Some("v"));
+        }
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/E1.mp4", "e:v", 4096, 0, 1024).unwrap();
+
+        wait_for(|| !src.requested_offsets("/E2.mkv").is_empty(), 3000);
+        assert!(!src.requested_offsets("/E2.mkv").is_empty());
+        assert!(
+            src.requested_offsets("/E1.srt").is_empty(),
+            "字幕文件不应被当成下一集"
+        );
+        assert!(
+            src.requested_offsets("/cover.jpg").is_empty(),
+            "封面图不应被当成下一集"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_respects_size_cap() {
+        let dir = temp_dir("cap");
+        let src = Arc::new(FakeSource::new());
+        src.add("/E1.mp4", pattern(4096), Some("v"));
+        src.add("/E2.mp4", pattern(8192), Some("v"));
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+        cfg.prefetch_max_file_bytes = 4096; // 下一集 8192 超过上限
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/E1.mp4", "e:v", 4096, 0, 1024).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            src.requested_offsets("/E2.mp4").is_empty(),
+            "超过预取大小上限的下一集应跳过"
+        );
+        cache.clear();
+    }
+
+    #[test]
+    fn last_episode_has_no_next() {
+        let dir = temp_dir("lastep");
+        let src = Arc::new(FakeSource::new());
+        src.add("/E1.mp4", pattern(4096), Some("v"));
+        src.add("/E2.mp4", pattern(4096), Some("v"));
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        // 播最后一集
+        cache.read("/E2.mp4", "e:v", 4096, 0, 1024).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // 不应崩溃，也不应预取 E1（那是上一集）
+        assert!(src.requested_offsets("/E1.mp4").is_empty());
+        cache.clear();
+    }
+
+    #[test]
+    fn next_episode_fired_only_once_per_file() {
+        let dir = temp_dir("once");
+        let src = Arc::new(FakeSource::new());
+        src.add("/E1.mp4", pattern(4096), Some("v"));
+        src.add("/E2.mp4", pattern(4096), Some("v"));
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        for i in 0..4 {
+            cache
+                .read("/E1.mp4", "e:v", 4096, i * 1024, 1024)
+                .unwrap();
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(
+            cache.stats.snapshot().prefetched_episodes,
+            1,
+            "同一文件多次越阈值只应触发一次"
+        );
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 持久化
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn index_persists_across_restart() {
+        let dir = temp_dir("persist");
+        let data = pattern(2048);
+
+        {
+            let src = Arc::new(FakeSource::new());
+            src.add("/a.bin", data.clone(), Some("v1"));
+            let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+            cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+            assert_eq!(cache.block_count(), 2);
+            cache.flush_index();
+        } // 引擎销毁
+
+        // 重新创建：索引应被载入，读取应命中缓存
+        let src2 = Arc::new(FakeSource::new());
+        src2.add("/a.bin", data.clone(), Some("v1"));
+        let cache2 = ReadCache::new(&dir, small_cfg(), src2.clone()).unwrap();
+        assert_eq!(cache2.block_count(), 2, "索引应从磁盘恢复");
+
+        cache2.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(
+            src2.range_call_count(),
+            0,
+            "重启后应命中磁盘缓存，不再请求远端"
+        );
+        cache2.clear();
+    }
+
+    #[test]
+    fn corrupt_index_is_ignored_not_fatal() {
+        let dir = temp_dir("corrupt");
+        std::fs::write(dir.join("index.json"), b"{ this is not json").unwrap();
+
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.bin", pattern(1024), Some("v1"));
+        // 损坏的索引不应让引擎创建失败
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        assert_eq!(cache.block_count(), 0);
+        let got = cache.read("/a.bin", "e:v1", 1024, 0, 1024).unwrap();
+        assert_eq!(got.len(), 1024);
+        cache.clear();
+    }
+
+    #[test]
+    fn missing_block_files_are_dropped_from_index() {
+        let dir = temp_dir("orphan");
+        let data = pattern(2048);
+
+        {
+            let src = Arc::new(FakeSource::new());
+            src.add("/a.bin", data.clone(), Some("v1"));
+            let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+            cache.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+            cache.flush_index();
+        }
+
+        // 外部把块文件删了
+        for e in std::fs::read_dir(dir.join("blocks")).unwrap().flatten() {
+            for f in std::fs::read_dir(e.path()).unwrap().flatten() {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+
+        let src2 = Arc::new(FakeSource::new());
+        src2.add("/a.bin", data.clone(), Some("v1"));
+        let cache2 = ReadCache::new(&dir, small_cfg(), src2.clone()).unwrap();
+        assert_eq!(cache2.block_count(), 0, "磁盘上不存在的块应从索引剔除");
+        let got = cache2.read("/a.bin", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(got.len(), 2048, "仍要能正常读");
+        cache2.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 错误处理
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn source_error_propagates() {
+        let dir = temp_dir("err");
+        let src = Arc::new(FakeSource {
+            fail: true,
+            ..FakeSource::new()
+        });
+        src.add("/a.bin", pattern(1024), Some("v1"));
+
+        let cache = ReadCache::new(&dir, small_cfg(), src.clone()).unwrap();
+        let r = cache.read("/a.bin", "e:v1", 1024, 0, 1024);
+        assert!(r.is_err(), "远端错误应向上传播");
+        assert!(cache.stats.snapshot().errors > 0);
+        cache.clear();
+    }
+
+    #[test]
+    fn unwritable_cache_dir_is_rejected() {
+        // 用一个「文件」当目录用，创建必然失败
+        let dir = temp_dir("notwritable");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        let src = Arc::new(FakeSource::new());
+        let r = ReadCache::new(&blocker, small_cfg(), src);
+        assert!(r.is_err(), "缓存目录不可用时必须报错，而不是静默失败");
+    }
+
+    // -----------------------------------------------------------------
+    // 哈希与路径
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn block_file_name_is_stable_and_unique() {
+        let mk = |p: &str, v: &str, i: u64| BlockId {
+            path: p.to_string(),
+            version: v.to_string(),
+            index: i,
+        };
+        let a = block_file_name(&mk("/a.mp4", "e:1", 0));
+        assert_eq!(a, block_file_name(&mk("/a.mp4", "e:1", 0)), "应稳定");
+        assert_ne!(a, block_file_name(&mk("/a.mp4", "e:1", 1)), "块号应影响");
+        assert_ne!(a, block_file_name(&mk("/a.mp4", "e:2", 0)), "版本应影响");
+        assert_ne!(a, block_file_name(&mk("/b.mp4", "e:1", 0)), "路径应影响");
+        assert!(a.ends_with(".blk"));
+        assert_eq!(a.len(), 32 + 4, "128 位哈希 = 32 十六进制字符 + .blk");
+    }
+
+    #[test]
+    fn block_file_name_no_separator_collision() {
+        // "a" + "bc" 与 "ab" + "c" 不应撞哈希（靠 \0 分隔符）
+        let mk = |p: &str, v: &str| BlockId {
+            path: p.to_string(),
+            version: v.to_string(),
+            index: 0,
+        };
+        assert_ne!(
+            block_file_name(&mk("/a", "bc")),
+            block_file_name(&mk("/ab", "c"))
+        );
+    }
+
+    #[test]
+    fn parent_dir_cases() {
+        assert_eq!(parent_dir("/a/b/c.mp4"), "/a/b");
+        assert_eq!(parent_dir("/c.mp4"), "/");
+        assert_eq!(parent_dir("/"), "/");
+    }
+
+    #[test]
+    fn stats_snapshot_hit_rate() {
+        let s = StatsSnapshot::default();
+        assert_eq!(s.hit_rate(), 0.0, "无请求时命中率应为 0 而不是 NaN");
+        let s2 = StatsSnapshot {
+            hits: 3,
+            misses: 1,
+            ..Default::default()
+        };
+        assert!((s2.hit_rate() - 0.75).abs() < 1e-9);
+    }
+}

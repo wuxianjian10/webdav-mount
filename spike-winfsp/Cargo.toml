@@ -1,0 +1,8 @@
+[package]
+name = "spike-winfsp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# winfsp_wrs 用预生成绑定，不需要 libclang（winfsp 0.13 走 bindgen，本机没 LLVM）
+winfsp_wrs = { version = "0.4.1", features = ["debug"] }

@@ -1,0 +1,84 @@
+name: build-installer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装 WinFsp（构建期依赖）
+        shell: pwsh
+        run: |
+          # winfsp_wrs_sys 的 build.rs 会读 HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir，
+          # 没装 WinFsp 会直接 panic，所以构建前必须先把驱动装上。
+          # MSI 就在仓库的 vendor/ 里，不用联网下载。
+          $msi = Join-Path $PWD 'vendor\winfsp-2.1.25156.msi'
+          Write-Host "安装 $msi"
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "WinFsp 安装失败，退出码 $($p.ExitCode)" }
+          $dir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp' -ErrorAction Stop).InstallDir
+          Write-Host "WinFsp 安装目录：$dir"
+
+      - name: 首次构建（产出 WinAppSDK 运行时目录）
+        working-directory: app
+        run: cargo build --release
+
+      - name: 打包运行时
+        working-directory: app
+        run: python tools/pack_runtime.py
+
+      - name: 二次构建（把运行时内嵌进 exe）
+        working-directory: app
+        run: cargo build --release
+
+      - name: 安装 Inno Setup 6.7.4
+        shell: pwsh
+        run: |
+          # 固定版本：与本地验证过的版本一致，避免语言包与编译器版本不匹配。
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          $dst = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $dst
+          $p = Start-Process $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup 安装失败，退出码 $($p.ExitCode)" }
+
+      - name: 编译安装包
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw '找不到 ISCC.exe' }
+          Write-Host "使用 $iscc"
+          & $iscc installer\webdav-mount.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 失败，退出码 $LASTEXITCODE" }
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: webdav-mount-windows-x64
+          path: |
+            app/target/release/webdav-mount.exe
+            dist/*.exe
+
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            app/target/release/webdav-mount.exe
+            dist/*.exe

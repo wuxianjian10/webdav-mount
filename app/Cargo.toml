@@ -1,0 +1,74 @@
+[package]
+name = "webdav-mount"
+version = "0.1.0"
+edition = "2021"
+description = "把 WebDAV 挂载为本地盘符（WinFsp + WinUI 3 玻璃模糊界面）"
+
+[dependencies]
+# WinUI 3 的 Rust 投影 + 内嵌 WinAppSDK 自包含运行时
+naui-winui3 = { version = "0.20.1", features = ["self-contained"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.62"
+
+# WinFsp 用户态文件系统（预生成绑定，不需要 libclang）
+winfsp_wrs = "0.4.1"
+
+# WebDAV 客户端
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "rustls-tls",
+    "gzip",
+] }
+url = "2"
+quick-xml = "0.37"
+
+# 配置与序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+base64 = "0.22"
+
+# 日志
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# 并发与工具
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+rayon = "1"
+anyhow = "1"
+thiserror = "2"
+percent-encoding = "2"
+bytes = "1"
+
+# 内嵌运行时的解压（build.rs 用它压缩，运行时用它解压）
+flate2 = "1"
+
+[build-dependencies]
+flate2 = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
