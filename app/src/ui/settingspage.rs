@@ -196,6 +196,24 @@ pub fn wire(ui: &Arc<Ui>) {
                 Ok(())
             }));
     }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .config_export_button
+            .Click(&RoutedEventHandler::new(move |_, _| {
+                run_export(&u);
+                Ok(())
+            }));
+    }
+    {
+        let u = ui.clone();
+        let _ = ui
+            .config_import_button
+            .Click(&RoutedEventHandler::new(move |_, _| {
+                run_import(&u);
+                Ok(())
+            }));
+    }
 }
 
 /// 回填。
@@ -270,6 +288,13 @@ pub fn load(ui: &Ui) {
         crate::paths::runtime_dir().display(),
     );
     let _ = ui.paths_text.SetText(&HSTRING::from(paths));
+
+    let portable = if crate::paths::is_portable() {
+        "当前为便携模式：配置、缓存、日志、运行时都放在 exe 所在目录，整个文件夹拷走即可换机器使用。"
+    } else {
+        "当前为普通模式：数据放在 AppData。想改成便携模式，把 exe 和 config.json 放进同一个文件夹（或在 exe 旁建一个 portable.txt）即可。"
+    };
+    let _ = ui.portable_text.SetText(&HSTRING::from(portable));
 
     let about = format!(
         "WebDAV Mount {}\n\
@@ -434,4 +459,123 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
         .spawn();
+}
+
+/// 导出配置到用户选的位置。
+///
+/// 先 `save()` 再导出：用户在界面上改的密码只存在内存里（明文），
+/// 不落盘的话导出去的是旧密文，导入方拿到的就是个过期密码。
+fn run_export(ui: &Arc<Ui>) {
+    let initial = crate::paths::app_data_dir().display().to_string();
+    let suggested = crate::configio::suggested_file_name();
+
+    let Some(dest) = crate::ui::folderpicker::pick_save_file(&initial, &suggested) else {
+        // 用户取消，不该弹报错
+        return;
+    };
+
+    let cfg = {
+        let mut st = state::state();
+        if let Err(e) = st.save() {
+            show_msg(
+                &ui.settings_msg_bar,
+                InfoBarSeverity::Error,
+                "导出前保存配置失败",
+                &format!("{e:#}"),
+            );
+            return;
+        }
+        st.cfg.clone()
+    };
+
+    match crate::configio::export_config(&cfg, &dest) {
+        Ok(sum) => {
+            let mut msg = format!(
+                "已导出 {} 个挂载点到：\n{}",
+                sum.profiles,
+                sum.path.display()
+            );
+            if sum.with_password > 0 {
+                msg.push_str(&format!(
+                    "\n其中 {} 个带密码——密码是 DPAPI 密文，换机器或换账户后需要重新输入。",
+                    sum.with_password
+                ));
+            }
+            let _ = ui.config_io_text.SetText(&HSTRING::from(msg.clone()));
+            show_msg(
+                &ui.settings_msg_bar,
+                InfoBarSeverity::Success,
+                "配置已导出",
+                &msg,
+            );
+        }
+        Err(e) => {
+            let text = format!("导出失败：{e:#}");
+            let _ = ui.config_io_text.SetText(&HSTRING::from(text.clone()));
+            show_msg(&ui.settings_msg_bar, InfoBarSeverity::Error, "导出失败", &text);
+        }
+    }
+}
+
+/// 从用户选的文件导入配置。
+///
+/// 导入是**整体覆盖**，所以 `configio::import_config` 内部会先备份。
+/// 写盘后必须 `reload()`——否则界面还拿着旧配置的内存副本，
+/// 下次任何一次 `pull()` 都会把导入的配置又覆盖回去。
+fn run_import(ui: &Arc<Ui>) {
+    let initial = crate::paths::app_data_dir().display().to_string();
+
+    let Some(src) = crate::ui::folderpicker::pick_open_file(&initial) else {
+        return;
+    };
+
+    let result = {
+        let st = state::state();
+        crate::configio::import_config(&st.store, &src)
+    };
+
+    match result {
+        Ok(sum) => {
+            {
+                let mut st = state::state();
+                st.reload();
+            }
+            load(ui);
+
+            let mut msg = format!("已导入 {} 个挂载点。", sum.profiles);
+            if let Some(b) = &sum.backup {
+                msg.push_str(&format!("\n覆盖前的配置已备份到：{}", b.display()));
+            }
+            if sum.passwords_unreadable > 0 {
+                msg.push_str(&format!(
+                    "\n⚠ 有 {} 个挂载点的密码在当前机器上解不开（DPAPI 绑定导出时的用户与机器），请到挂载页重新输入。",
+                    sum.passwords_unreadable
+                ));
+            }
+            if !sum.warnings.is_empty() {
+                msg.push_str("\n导入的配置自身有这些问题（挂载页会再校验一次）：");
+                for w in sum.warnings.iter().take(5) {
+                    msg.push_str(&format!("\n· {w}"));
+                }
+            }
+            msg.push_str("\n已挂载的盘符不受影响；重启程序后新配置才完全生效。");
+
+            let _ = ui.config_io_text.SetText(&HSTRING::from(msg.clone()));
+            show_msg(
+                &ui.settings_msg_bar,
+                if sum.passwords_unreadable > 0 {
+                    InfoBarSeverity::Warning
+                } else {
+                    InfoBarSeverity::Success
+                },
+                "配置已导入",
+                &msg,
+            );
+        }
+        Err(e) => {
+            let text = format!("导入失败，当前配置未被改动：{e:#}");
+            let _ = ui.config_io_text.SetText(&HSTRING::from(text.clone()));
+            show_msg(&ui.settings_msg_bar, InfoBarSeverity::Error, "导入失败", &text);
+        }
+    }
 }

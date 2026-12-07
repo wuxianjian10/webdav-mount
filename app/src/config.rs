@@ -631,6 +631,14 @@ impl AppConfig {
         }
     }
 
+    /// 供「导入配置」用的迁移入口。
+    ///
+    /// 导入的配置可能来自旧版本，必须先迁到当前版本再写回，
+    /// 否则下次启动会再迁一次，而中间这段时间界面读到的字段是缺的。
+    pub fn migrate_public(&mut self) {
+        self.migrate();
+    }
+
     pub fn profile(&self, id: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == id)
     }

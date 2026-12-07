@@ -1,5 +1,7 @@
 //! 路径约定。集中在一处，避免各模块自己拼 `%APPDATA%`。
 //!
+//! ## 普通模式（默认）
+//!
 //! | 用途 | 位置 |
 //! |---|---|
 //! | 配置 | `%APPDATA%\WebDAVMount\config.json` |
@@ -9,19 +11,106 @@
 //!
 //! 配置放 `%APPDATA%`（漫游）、缓存与日志放 `%LOCALAPPDATA%`（不漫游）——
 //! 缓存动辄几个 G，跟着用户配置漫游到别的机器毫无意义。
+//!
+//! ## 便携模式
+//!
+//! exe 同目录下**存在 `portable.txt` 或 `config.json`** 时启用，
+//! 此时上表四项全部改到 **exe 所在目录**：
+//!
+//! ```text
+//! <exe 目录>\
+//!   webdav-mount.exe
+//!   config.json      ← 配置
+//!   portable.txt     ← 可选标记（只有 config.json 时也会启用便携）
+//!   logs\            ← 日志
+//!   cache\<id>\      ← 缓存（默认位置，profile 里可单独覆盖）
+//!   rt\              ← 自包含运行时解压目录
+//! ```
+//!
+//! 整个文件夹拷到别的机器/别的盘就能直接用，配置和缓存都跟着走。
+//!
+//! **为什么要求目录可写**：便携模式下配置要写回同目录，
+//! 如果 exe 被放在 `C:\Program Files` 这类只读位置，写配置会失败——
+//! 那等于悄悄丢配置。所以探测到不可写就回落到 AppData，并在日志里说清楚。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// 应用目录名。
 pub const APP_DIR: &str = "WebDAVMount";
 
-/// `%APPDATA%\WebDAVMount`
+/// 便携模式标记文件名。
+pub const PORTABLE_MARKER: &str = "portable.txt";
+
+/// 判定某个目录是否应该走便携模式。
+///
+/// 抽成独立函数是为了能脱离 `current_exe()` 做单元测试。
+fn decide_portable(dir: &Path) -> Option<PathBuf> {
+    let wants = dir.join(PORTABLE_MARKER).is_file() || dir.join("config.json").is_file();
+    if !wants {
+        return None;
+    }
+    if !is_writable(dir) {
+        tracing::warn!(
+            "[路径] {} 下检测到便携标记，但目录不可写，回落到 AppData（配置不会丢）",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// 目录是否可写（写一个探针文件再删掉）。
+fn is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".wdm-portable-probe");
+    match std::fs::write(&probe, b"") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 便携模式的数据根目录；非便携模式返回 `None`。
+///
+/// 结果只算一次并缓存——`current_exe()` 每次都要一次系统调用，
+/// 而这个函数在挂载、读配置、写日志时都会被调到。
+fn portable_dir() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?.to_path_buf();
+        let decided = decide_portable(&dir);
+        if let Some(d) = &decided {
+            tracing::info!("[路径] 便携模式：配置/缓存/日志/运行时全部放在 {}", d.display());
+        }
+        decided
+    })
+    .clone()
+}
+
+/// 是否处于便携模式（供界面展示与测试用）。
+pub fn is_portable() -> bool {
+    portable_dir().is_some()
+}
+
+/// 配置与漫游数据的根目录。
+///
+/// 便携模式下就是 exe 所在目录（不再套一层 `WebDAVMount`），
+/// 这样用户把 exe 和 config.json 放一起就能直接用。
 pub fn app_data_dir() -> PathBuf {
+    if let Some(d) = portable_dir() {
+        return d;
+    }
     roaming_base().join(APP_DIR)
 }
 
-/// `%LOCALAPPDATA%\WebDAVMount`
+/// 缓存、日志、运行时的根目录。
 pub fn local_data_dir() -> PathBuf {
+    if let Some(d) = portable_dir() {
+        return d;
+    }
     local_base().join(APP_DIR)
 }
 
@@ -112,8 +201,62 @@ mod tests {
 
     #[test]
     fn paths_are_under_app_dir() {
+        // 测试二进制的同目录不会有 portable.txt / config.json，
+        // 但万一有人把测试产物和配置放一起，就跳过——这条测的是「非便携」时的约定。
+        if is_portable() {
+            return;
+        }
         assert!(config_file().ends_with("WebDAVMount\\config.json"));
         assert!(log_dir().ends_with("WebDAVMount\\logs"));
         assert!(default_cache_dir("p1").ends_with("cache\\p1"));
+    }
+
+    /// 造一个空的临时目录（名字带纳秒，避免并行测试互相踩）。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("wdm-paths-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn empty_dir_is_not_portable() {
+        let dir = temp_dir("empty");
+        assert!(
+            decide_portable(&dir).is_none(),
+            "同目录没有标记时必须回落到 AppData，否则普通安装版会到处写数据"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_file_enables_portable() {
+        let dir = temp_dir("marker");
+        std::fs::write(dir.join(PORTABLE_MARKER), b"").unwrap();
+        assert_eq!(decide_portable(&dir), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_json_alone_enables_portable() {
+        // 用户把 config.json 和 exe 放一起就期望它被用上，不该还要再建个标记文件
+        let dir = temp_dir("cfg");
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(decide_portable(&dir), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_file_is_cleaned_up() {
+        let dir = temp_dir("probe");
+        assert!(is_writable(&dir));
+        assert!(
+            !dir.join(".wdm-portable-probe").exists(),
+            "探针文件必须删掉，否则用户会在目录里看到一个莫名其妙的小文件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

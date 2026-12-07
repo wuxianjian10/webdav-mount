@@ -144,7 +144,11 @@ pub struct Ui {
     pub driver_text: TextBlock,
     pub driver_open_button: Button,
     pub driver_recheck_button: Button,
+    pub config_export_button: Button,
+    pub config_import_button: Button,
+    pub config_io_text: TextBlock,
     pub paths_text: TextBlock,
+    pub portable_text: TextBlock,
     pub about_text: TextBlock,
 }
 
@@ -242,7 +246,11 @@ impl Ui {
             driver_text: need(&root, "DriverText")?,
             driver_open_button: need(&root, "DriverOpenButton")?,
             driver_recheck_button: need(&root, "DriverRecheckButton")?,
+            config_export_button: need(&root, "ConfigExportButton")?,
+            config_import_button: need(&root, "ConfigImportButton")?,
+            config_io_text: need(&root, "ConfigIoText")?,
             paths_text: need(&root, "PathsText")?,
+            portable_text: need(&root, "PortableText")?,
             about_text: need(&root, "AboutText")?,
 
             root,

@@ -19,6 +19,7 @@
 pub mod autostart;
 pub mod cache;
 pub mod config;
+pub mod configio;
 pub mod datasource;
 pub mod discover;
 pub mod dpapi;

@@ -434,9 +434,24 @@ pub const SHELL: &str = r##"
           <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                   BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                   BorderThickness="1" CornerRadius="8" Padding="18">
+            <StackPanel Spacing="12">
+              <TextBlock Text="配置备份" FontSize="16" FontWeight="SemiBold"/>
+              <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button x:Name="ConfigExportButton" Content="导出配置…"/>
+                <Button x:Name="ConfigImportButton" Content="导入配置…"/>
+              </StackPanel>
+              <TextBlock x:Name="ConfigIoText" Text="" FontSize="12" Opacity="0.8" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+              <TextBlock Text="导出的是当前配置（含挂载点、缓存参数、点播联动）。密码用 Windows DPAPI 加密保存，只有导出时的那台机器、那个账户能解开——换机器导入后需要重新输入密码。导入会整体覆盖当前配置，覆盖前自动备份一份。" FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
+
+          <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                  BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                  BorderThickness="1" CornerRadius="8" Padding="18">
             <StackPanel Spacing="10">
               <TextBlock Text="路径" FontSize="16" FontWeight="SemiBold"/>
               <TextBlock x:Name="PathsText" Text="" FontSize="12" Opacity="0.8" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+              <TextBlock x:Name="PortableText" Text="" FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
             </StackPanel>
           </Border>
 

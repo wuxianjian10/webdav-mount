@@ -17,8 +17,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, FILEOPENDIALOGOPTIONS,
-    FOS_FORCEFILESYSTEM, FOS_NOVALIDATE, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem,
+    SHCreateItemFromParsingName, FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_NOVALIDATE,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 /// 弹出「选择文件夹」对话框。
@@ -28,6 +29,41 @@ use windows::Win32::UI::Shell::{
 ///
 /// **必须在 UI 线程调用**（对话框是模态的）。
 pub fn pick_folder(initial: &str) -> Option<PathBuf> {
+    run_dialog(DialogKind::PickFolder, initial, None).map(|(p, _)| p)
+}
+
+/// 弹出「选择要导入的配置文件」对话框。
+///
+/// 返回 `(路径, 是否用户主动取消)`：取消时路径为 `None`，
+/// 这样调用方能区分「用户取消」和「对话框创建失败」——
+///
+/// **必须在 UI 线程调用。**
+pub fn pick_open_file(initial: &str) -> Option<PathBuf> {
+    run_dialog(DialogKind::OpenFile, initial, None).map(|(p, _)| p)
+}
+
+/// 弹出「保存配置文件」对话框。
+///
+/// `suggested` 是预填的文件名。用户取消返回 `None`。
+///
+/// **必须在 UI 线程调用。**
+pub fn pick_save_file(initial: &str, suggested: &str) -> Option<PathBuf> {
+    run_dialog(DialogKind::SaveFile, initial, Some(suggested)).map(|(p, _)| p)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DialogKind {
+    PickFolder,
+    OpenFile,
+    SaveFile,
+}
+
+/// 三个对话框共用的实现：只有 `CLSID`、选项位和标题不同。
+fn run_dialog(
+    kind: DialogKind,
+    initial: &str,
+    suggested: Option<&str>,
+) -> Option<(PathBuf, bool)> {
     // SAFETY: 以下均为标准 COM 调用。所有 out 参数在返回前检查，
     // 失败路径上不泄漏已创建的接口。
     unsafe {
@@ -36,21 +72,66 @@ pub fn pick_folder(initial: &str) -> Option<PathBuf> {
         let need_uninit = hr.is_ok();
 
         let result = (|| -> Option<PathBuf> {
-            let dialog: IFileDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let dialog: IFileDialog = match kind {
+                DialogKind::SaveFile => {
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?
+                }
+                _ => CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?,
+            };
+
             let flags = dialog.GetOptions().ok()?;
+            let mut extra = FOS_FORCEFILESYSTEM.0 | FOS_NOVALIDATE.0;
+            match kind {
+                DialogKind::PickFolder => {
+                    extra |= FOS_PICKFOLDERS.0 | FOS_PATHMUSTEXIST.0;
+                }
+                DialogKind::OpenFile => {
+                    extra |= FOS_PATHMUSTEXIST.0;
+                }
+                DialogKind::SaveFile => {
+                    // 覆盖已有文件前必须问一句，否则手滑就把别的配置盖了
+                    extra |= FOS_OVERWRITEPROMPT.0;
+                }
+            }
             dialog
-                .SetOptions(FILEOPENDIALOGOPTIONS(
-                    flags.0
-                        | FOS_PICKFOLDERS.0
-                        | FOS_FORCEFILESYSTEM.0
-                        | FOS_PATHMUSTEXIST.0
-                        | FOS_NOVALIDATE.0,
-                ))
+                .SetOptions(FILEOPENDIALOGOPTIONS(flags.0 | extra))
                 .ok()?;
 
-            let title: Vec<u16> = "选择缓存目录".encode_utf16().chain(Some(0)).collect();
+            let title = match kind {
+                DialogKind::PickFolder => "选择缓存目录",
+                DialogKind::OpenFile => "选择要导入的配置文件",
+                DialogKind::SaveFile => "导出配置到…",
+            };
+            let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
             let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+
+            // 只有文件对话框需要类型过滤器
+            if kind != DialogKind::PickFolder {
+                let name: Vec<u16> = "WebDAV Mount 配置 (*.json)"
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let pattern: Vec<u16> = "*.json".encode_utf16().chain(Some(0)).collect();
+                let all_name: Vec<u16> = "所有文件 (*.*)".encode_utf16().chain(Some(0)).collect();
+                let all_pattern: Vec<u16> = "*.*".encode_utf16().chain(Some(0)).collect();
+                let specs = [
+                    COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name.as_ptr()),
+                        pszSpec: PCWSTR(pattern.as_ptr()),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(all_name.as_ptr()),
+                        pszSpec: PCWSTR(all_pattern.as_ptr()),
+                    },
+                ];
+                let _ = dialog.SetFileTypes(&specs);
+                let _ = dialog.SetFileTypeIndex(1);
+            }
+
+            if let Some(name) = suggested {
+                let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                let _ = dialog.SetFileName(PCWSTR(wide.as_ptr()));
+            }
 
             // 初始目录
             let trimmed = initial.trim();
@@ -81,6 +162,7 @@ pub fn pick_folder(initial: &str) -> Option<PathBuf> {
         if need_uninit {
             CoUninitialize();
         }
-        result
+        result.map(|p| (p, false))
     }
 }
+
