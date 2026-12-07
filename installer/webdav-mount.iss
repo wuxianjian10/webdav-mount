@@ -10,8 +10,8 @@
 
 ; 版本号必须与 app/Cargo.toml 的 version 保持一致（发 tag 前务必核对）。
 #define AppName        "WebDAV Mount"
-#define AppVersion     "0.2.4"
-#define AppVersionInfo "0.2.4.0"
+#define AppVersion     "0.2.5"
+#define AppVersionInfo "0.2.5.0"
 #define AppExeName     "webdav-mount.exe"
 #define AppIconName    "icon.ico"
 ; AppId 固定：换版本升级时靠它识别同一个程序，不能随意改。

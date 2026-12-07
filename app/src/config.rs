@@ -278,6 +278,24 @@ pub struct AppSettings {
     /// 提前预取几集（含队列与轮播）。
     #[serde(default = "default_playlist_ahead")]
     pub playlist_ahead: u32,
+
+    /// 是否按点播状态主动清理已播完的缓存。
+    ///
+    /// **为什么需要它**：缓存淘汰只在「写入新块且超上限」时才触发。
+    /// 缓存顶满、命中率 100%、没有新数据进来时，播完的视频会永久占着空间
+    /// （实测滞留 3.4 GiB、最久 12.7 小时没人碰）。
+    ///
+    /// 开启后会定期把「正在播 + 队列 + 轮播目标 + 续播点」之外的缓存整份删掉。
+    /// **拿不到点播状态时一次都不会清**——宁可留着垃圾，也不闭着眼睛删。
+    #[serde(default = "default_true")]
+    pub playlist_prune_finished: bool,
+
+    /// 判定「已播完」的空闲时间（秒）。
+    ///
+    /// 一个文件这么久没被读过、且不在保留集里，才会被删。
+    /// 留这个窗口是因为播放器可能还开着句柄、或用户要往回拖进度条。
+    #[serde(default = "default_playlist_prune_idle_secs")]
+    pub playlist_prune_idle_secs: u64,
 }
 
 /// 顶层配置。
@@ -372,6 +390,9 @@ fn default_playlist_poll_secs() -> u64 {
 fn default_playlist_ahead() -> u32 {
     2
 }
+fn default_playlist_prune_idle_secs() -> u64 {
+    900
+}
 
 impl Default for CacheConfig {
     fn default() -> Self {
@@ -418,6 +439,8 @@ impl Default for AppSettings {
             playlist_state_file: String::new(),
             playlist_poll_secs: default_playlist_poll_secs(),
             playlist_ahead: default_playlist_ahead(),
+            playlist_prune_finished: true,
+            playlist_prune_idle_secs: default_playlist_prune_idle_secs(),
         }
     }
 }

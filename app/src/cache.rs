@@ -269,6 +269,14 @@ pub struct ReadCache {
     index: Arc<Mutex<Index>>,
     pub stats: Arc<CacheStats>,
     read_state: Mutex<HashMap<String, ReadState>>,
+    /// 每个路径最后一次被**读**的墙钟时间。
+    ///
+    /// 主动清理（[`Self::prune_finished`]）要判断「这个文件是不是已经没人碰了」。
+    /// 索引里的 `last_access` 是**单调递增的序号**，不是时间——只能比先后，
+    /// 比不出「隔了多久」，所以必须另外记一份墙钟时间。
+    ///
+    /// 本进程没读过的块（启动时的存量）没有记录，清理时退到块文件的修改时间。
+    last_read_at: Mutex<HashMap<String, std::time::Instant>>,
     /// 已在队列里、还没完成的块，避免重复投递。
     ///
     /// 与预取线程**共享**同一个 `Arc`：读路径负责插入，
@@ -330,6 +338,7 @@ impl ReadCache {
             index: Arc::new(Mutex::new(index)),
             stats: Arc::new(CacheStats::default()),
             read_state: Mutex::new(HashMap::new()),
+            last_read_at: Mutex::new(HashMap::new()),
             pending: Arc::new(Mutex::new(HashSet::new())),
             next_episode_fired: Mutex::new(HashSet::new()),
             playlist_fired: Arc::new(Mutex::new(HashSet::new())),
@@ -371,6 +380,11 @@ impl ReadCache {
             return Ok(Vec::new());
         }
         let len = len.min(file_size - offset);
+        // 记一次墙钟读取时间：主动清理靠它判断「这个文件是不是没人碰了」。
+        // 放在最前面，早退路径（len == 0）也要覆盖——播放器偶尔会发零长读。
+        self.last_read_at
+            .lock()
+            .insert(path.to_string(), std::time::Instant::now());
 
         let bs = self.cfg.block_size as u64;
         let first = offset / bs;
@@ -930,6 +944,141 @@ impl ReadCache {
         self.index.lock().blocks.len()
     }
 
+    /// 按点播状态**主动**清理已经播完的缓存。
+    ///
+    /// ## 为什么必须有这一层
+    ///
+    /// 淘汰（[`evict_blocks`]）完全是**被动**的：它只在 `store_block` 里作为
+    /// 副作用触发，必须同时满足「有新块写入」**且**「已超上限」才会执行。
+    ///
+    /// 缓存顶满、命中率 100%、没有新数据进来时（实测 2026-12-07：
+    /// 占用 8190/8192 MiB、`淘汰 0`、网络 0 MiB），播完的视频会**永久**躺着。
+    /// 实测滞留 3.4 GiB，最久的一块 12.7 小时没人碰过。
+    ///
+    /// 所以清理必须由外部驱动：点播软件说「这些还要播」，其余的整份删掉。
+    ///
+    /// ## 什么一定不会被删
+    ///
+    /// - `keep` 里的路径（正在播 / 队列 / 轮播目标 / 续播点）；
+    /// - 最近 `min_idle` 内被读过的路径（播放器可能还开着句柄）；
+    /// - 正在预取的路径（`pending` / `playlist_fired` 里还有它）。
+    ///
+    /// `keep` 为空时**直接返回**——那意味着调用方没拿到点播状态，
+    /// 这时候删缓存等于闭着眼睛删，宁可留着。
+    ///
+    /// ## 空闲时间怎么算
+    ///
+    /// 优先用本进程记的读时间；本进程没读过（启动时的存量块）就退到
+    /// 块文件的修改时间——块是先落盘再登记索引的，写入时间能代表
+    /// 「最后一次动它」。两个都拿不到就**不删**。
+    ///
+    /// 返回释放的字节数。
+    pub fn prune_finished(&self, keep: &HashSet<String>, min_idle: Duration) -> u64 {
+        if keep.is_empty() {
+            return 0;
+        }
+
+        // 分阶段取快照，**不嵌套持锁**——清理一分钟才跑一次，
+        // 多拷贝几百条元数据远比引入死锁风险划算。
+        let per_path: HashMap<String, Vec<(BlockId, String)>> = {
+            let idx = self.index.lock();
+            let mut m: HashMap<String, Vec<(BlockId, String)>> = HashMap::new();
+            for (id, meta) in idx.blocks.iter() {
+                m.entry(id.path.clone())
+                    .or_default()
+                    .push((id.clone(), meta.file.clone()));
+            }
+            m
+        };
+        let busy: HashSet<String> = {
+            let pending = self.pending.lock();
+            let fired = self.playlist_fired.lock();
+            let mut s: HashSet<String> = pending.iter().map(|id| id.path.clone()).collect();
+            s.extend(fired.iter().cloned());
+            s
+        };
+        let read_at: HashMap<String, std::time::Instant> = {
+            self.last_read_at.lock().clone()
+        };
+
+        let now = std::time::Instant::now();
+        let mut victims: Vec<(BlockId, String)> = Vec::new();
+        let mut victim_paths: Vec<String> = Vec::new();
+
+        for (path, blocks) in &per_path {
+            if keep.contains(path) || busy.contains(path) {
+                continue;
+            }
+            let idle = match read_at.get(path) {
+                Some(t) => now.saturating_duration_since(*t),
+                None => {
+                    // 本进程没读过：退到最新一块的修改时间。
+                    let newest = blocks
+                        .iter()
+                        .filter_map(|(_, f)| std::fs::metadata(self.block_path(f)).ok())
+                        .filter_map(|md| md.modified().ok())
+                        .max();
+                    match newest {
+                        Some(mt) => std::time::SystemTime::now()
+                            .duration_since(mt)
+                            .unwrap_or(Duration::ZERO),
+                        // 拿不到时间就不删——宁可留着垃圾。
+                        None => continue,
+                    }
+                }
+            };
+            if idle < min_idle {
+                continue;
+            }
+            victim_paths.push(path.clone());
+            victims.extend(blocks.iter().cloned());
+        }
+
+        if victims.is_empty() {
+            return 0;
+        }
+
+        let mut freed = 0u64;
+        {
+            let mut idx = self.index.lock();
+            for (id, file) in &victims {
+                if let Some(meta) = idx.remove(id) {
+                    freed += meta.size;
+                    let _ = std::fs::remove_file(self.block_path(file));
+                }
+            }
+        }
+
+        // 被整份删掉的路径，状态表也要一起清，否则残留的顺序读状态
+        // 和「下一集已预取」标记会让它再也不会被重新预取。
+        {
+            let mut rs = self.read_state.lock();
+            let mut nf = self.next_episode_fired.lock();
+            let mut ra = self.last_read_at.lock();
+            for p in &victim_paths {
+                rs.remove(p);
+                nf.remove(p);
+                ra.remove(p);
+            }
+        }
+
+        for p in &victim_paths {
+            tracing::info!(
+                "已清理播完的缓存：{}（{} 块）",
+                crate::webdav::file_name_of(p),
+                per_path.get(p).map(|b| b.len()).unwrap_or(0)
+            );
+        }
+        tracing::info!(
+            "缓存清理完成：{} 个文件共 {} 块，释放 {} MiB",
+            victim_paths.len(),
+            victims.len(),
+            freed / (1024 * 1024)
+        );
+        self.flush_index();
+        freed
+    }
+
     /// 丢弃某个路径**所有版本**的缓存块。
     ///
     /// 远端文件更新后调用，避免旧块继续占空间。
@@ -999,6 +1148,7 @@ impl ReadCache {
             }
         }
         self.read_state.lock().clear();
+        self.last_read_at.lock().clear();
         self.next_episode_fired.lock().clear();
         self.playlist_fired.lock().clear();
         self.pending.lock().clear();
@@ -2937,5 +3087,165 @@ mod tests {
         );
 
         cache2.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 主动清理已播完的缓存
+    // -----------------------------------------------------------------
+
+    /// 保留集里的文件绝对不能删——正在播的那一集就在里面。
+    #[test]
+    fn prune_keeps_everything_in_keep_set() {
+        let dir = temp_dir("prune-keep");
+        let src = Arc::new(FakeSource::new());
+        src.add("/playing.mp4", pattern(2048), Some("v1"));
+        src.add("/queued.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/playing.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        cache.read("/queued.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(cache.block_count(), 4);
+
+        let keep: HashSet<String> =
+            ["/playing.mp4".to_string(), "/queued.mp4".to_string()].into();
+        // min_idle 设成 0：就算「立刻就闲置」也不能删，保留集是硬保护。
+        let freed = cache.prune_finished(&keep, Duration::ZERO);
+
+        assert_eq!(freed, 0, "保留集里的文件一个字节都不能删");
+        assert_eq!(cache.block_count(), 4);
+        cache.clear();
+    }
+
+    /// 保留集为空 = 调用方没拿到点播状态 → 一律不动。
+    ///
+    /// 这是「点播软件没启动时绝不能闭着眼睛删缓存」这条底线的回归。
+    #[test]
+    fn prune_with_empty_keep_set_is_a_no_op() {
+        let dir = temp_dir("prune-empty");
+        let src = Arc::new(FakeSource::new());
+        src.add("/a.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/a.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(cache.block_count(), 2);
+
+        let freed = cache.prune_finished(&HashSet::new(), Duration::ZERO);
+
+        assert_eq!(freed, 0, "保留集为空时必须什么都不删");
+        assert_eq!(cache.block_count(), 2, "块应原封不动");
+        cache.clear();
+    }
+
+    /// 不在保留集、且空闲够久的文件，整份删掉。
+    #[test]
+    fn prune_removes_idle_files_outside_keep_set() {
+        let dir = temp_dir("prune-stale");
+        let src = Arc::new(FakeSource::new());
+        src.add("/done.mp4", pattern(2048), Some("v1"));
+        src.add("/playing.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/done.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        cache.read("/playing.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(cache.block_count(), 4);
+
+        // 空闲阈值设成 0：本进程刚读过也照样算「够久」，只让保留集起作用。
+        let keep: HashSet<String> = ["/playing.mp4".to_string()].into();
+        let freed = cache.prune_finished(&keep, Duration::ZERO);
+
+        assert_eq!(freed, 2048, "应释放已播完那一集的全部字节");
+        assert_eq!(cache.block_count(), 2, "只应剩下正在播的那一集");
+        assert!(
+            !cache.last_read_at.lock().contains_key("/done.mp4"),
+            "被清掉的路径，读取时间记录也要一起清"
+        );
+        cache.clear();
+    }
+
+    /// 空闲时间不够的文件不删——播放器可能还开着句柄。
+    #[test]
+    fn prune_respects_min_idle() {
+        let dir = temp_dir("prune-idle");
+        let src = Arc::new(FakeSource::new());
+        src.add("/just-read.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/just-read.mp4", "e:v1", 2048, 0, 2048).unwrap();
+
+        // 刚读过，阈值 1 小时 → 不该删。
+        let keep: HashSet<String> = ["/something-else.mp4".to_string()].into();
+        let freed = cache.prune_finished(&keep, Duration::from_secs(3600));
+
+        assert_eq!(freed, 0, "刚读过的文件不应被清理");
+        assert_eq!(cache.block_count(), 2);
+        cache.clear();
+    }
+
+    /// 启动时的存量块（本进程没读过）按块文件修改时间兜底。
+    ///
+    /// 这是「新版本启动后自动回收上个版本滞留的 3.4 GiB」那条路径的回归。
+    #[test]
+    fn prune_uses_block_mtime_for_blocks_never_read_in_this_process() {
+        let dir = temp_dir("prune-legacy");
+        let src = Arc::new(FakeSource::new());
+        src.add("/legacy.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/legacy.mp4", "e:v1", 2048, 0, 2048).unwrap();
+        assert_eq!(cache.block_count(), 2);
+
+        // 模拟「另一个进程留下的存量」：抹掉本进程的读时间记录。
+        cache.last_read_at.lock().clear();
+
+        // 块文件是刚写的 → 阈值 1 小时不该删。
+        let keep: HashSet<String> = ["/other.mp4".to_string()].into();
+        assert_eq!(
+            cache.prune_finished(&keep, Duration::from_secs(3600)),
+            0,
+            "块文件刚写入，不应按存量清理"
+        );
+        assert_eq!(cache.block_count(), 2);
+
+        // 阈值设成 0 → 没有读记录时按 mtime 兜底，mtime 早于 now，必然够久。
+        let freed = cache.prune_finished(&keep, Duration::ZERO);
+        assert_eq!(freed, 2048, "存量块应按 mtime 兜底被清掉");
+        assert_eq!(cache.block_count(), 0);
+        cache.clear();
+    }
+
+    /// 正在预取的路径不能删——删了预取线程会把块写进一个已被摘掉的路径。
+    #[test]
+    fn prune_skips_paths_being_prefetched() {
+        let dir = temp_dir("prune-busy");
+        let src = Arc::new(FakeSource::new());
+        src.add("/prefetching.mp4", pattern(2048), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.read("/prefetching.mp4", "e:v1", 2048, 0, 2048).unwrap();
+
+        // 假装这个路径正在被点播预取。
+        cache
+            .playlist_fired
+            .lock()
+            .insert("/prefetching.mp4".to_string());
+
+        let keep: HashSet<String> = ["/other.mp4".to_string()].into();
+        let freed = cache.prune_finished(&keep, Duration::ZERO);
+
+        assert_eq!(freed, 0, "正在预取的路径不能删");
+        assert_eq!(cache.block_count(), 2);
+        cache.clear();
     }
 }

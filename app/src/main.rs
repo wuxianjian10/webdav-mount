@@ -110,6 +110,26 @@ fn main() {
                 c.set_playlist_follow(enabled);
             }
         },
+        // 保留集 → 主动清理已播完的缓存。
+        //
+        // 缓存淘汰是被动的（只在写入新块且超上限时触发），缓存顶满又没有新数据
+        // 进来时，播完的视频会永久占着空间。这一层由点播状态驱动：
+        // 不在保留集、且空闲超过阈值 的文件整份删掉。
+        //
+        // **只有真的拿到点播状态才会走到这里**（见 `playlist::spawn`），
+        // 所以点播软件没启动时绝不会误删。
+        |keep| {
+            let st = webdav_mount::ui::state::state();
+            let s = &st.cfg.settings;
+            if !s.playlist_prune_finished {
+                return;
+            }
+            let idle = std::time::Duration::from_secs(s.playlist_prune_idle_secs.clamp(60, 86_400));
+            let caches = webdav_mount::mount::MountManager::global().caches();
+            for c in &caches {
+                c.prune_finished(&keep, idle);
+            }
+        },
     );
 
     // ---- 健康摘要 ----

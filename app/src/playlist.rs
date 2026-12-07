@@ -268,6 +268,13 @@ const MAX_QUEUE_TARGETS: usize = 8;
 /// 单轮预取目标总数硬上限（队列 + 轮播 + 续播点）。
 const MAX_TOTAL_TARGETS: usize = 16;
 
+/// 两次缓存清理之间的最小间隔。
+///
+/// 轮询是每 5 秒一次，但清理要扫一遍索引并 stat 磁盘上的块文件，
+/// 每 5 秒做一次纯属浪费；一分钟一次足够——播完的视频晚一分钟回收
+/// 没有任何可感知的影响。
+const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 预测接下来要播的条目。
 ///
 /// 返回的顺序就是预取优先级：续播点 > 队列 > 轮播。
@@ -374,6 +381,28 @@ pub fn predict_full(
         }
     }
 
+    out
+}
+
+/// **保留集**：这些路径的缓存一定不能被主动清理。
+///
+/// = 正在播的那一集 + [`predict_full`] 算出的全部预取目标。
+///
+/// ## 为什么必须单独把「正在播」加回来
+///
+/// [`predict_full`] 明确把 `current` 排除在结果之外（正在播的不用预取）。
+/// 但清理的语义正好相反——正在播的那一集是**最不能删**的。
+/// 只拿预取目标当保留集，会把正在播的视频当成「已播完」删掉，
+/// 播放当场卡住。这是本函数存在的唯一理由。
+pub fn keep_paths(state: &PlaylistState, targets: &[Target]) -> HashSet<String> {
+    let mut out: HashSet<String> = targets.iter().map(|t| t.path.clone()).collect();
+    if let Some(cur) = &state.current {
+        if let Some(item) = state.library.iter().find(|x| x.id == cur.video_id) {
+            if let Some(p) = item_remote_path(item) {
+                out.insert(p);
+            }
+        }
+    }
     out
 }
 
@@ -690,11 +719,21 @@ pub fn follow_after_poll(enabled: bool, fetched: bool) -> bool {
 /// 「同目录下一集」猜测——点播软件已经明确告诉我们接下来播什么，
 /// 再按文件名猜一次就是白拉几 GB。拉不到状态（软件没启动 / 接口超时）时
 /// 传 `false`，让猜测预取继续兜底，不能两头都空。
-pub fn spawn<F, G, H>(mut read_settings: F, mut on_target: G, mut on_follow: H)
-where
+///
+/// `on_keep` 收到**保留集**（正在播 + 全部预取目标），缓存据此清理已播完的文件。
+/// 只在真的拿到点播状态时才会被调用——**拿不到状态就一次都不调**，
+/// 这是「状态不可用时绝不动缓存」这条底线的实现方式。
+/// 内部按 [`PRUNE_MIN_INTERVAL`] 节流，不必每轮都扫一遍索引。
+pub fn spawn<F, G, H, K>(
+    mut read_settings: F,
+    mut on_target: G,
+    mut on_follow: H,
+    mut on_keep: K,
+) where
     F: FnMut() -> PlaylistSettings + Send + 'static,
     G: FnMut(Target) + Send + 'static,
     H: FnMut(bool) + Send + 'static,
+    K: FnMut(HashSet<String>) + Send + 'static,
 {
     std::thread::Builder::new()
         .name("wdm-playlist".into())
@@ -713,6 +752,9 @@ where
             let mut snapshot_path: Option<String> = None;
             let mut snapshot_probe_done = false;
             let mut snapshot_logged = false;
+            // 上一次把保留集交给缓存做清理的时间。`None` 表示还没做过——
+            // **第一次拿到状态就要立刻清一次**，把上个版本滞留的存量收掉。
+            let mut last_prune: Option<std::time::Instant> = None;
 
             loop {
                 if is_stopped() {
@@ -828,9 +870,28 @@ where
                             }
                             last_logged = paths;
                         }
+                        // 主动清理：把保留集交给缓存，删掉已播完的文件。
+                        //
+                        // 放在这里（而不是循环开头）是有意的：**只有真的拿到
+                        // 点播状态才会走到这一行**。点播软件没启动、接口超时、
+                        // JSON 变了——这些分支一次都不会调 `on_keep`，
+                        // 于是「拿不到状态时绝不动缓存」这条底线自动成立。
+                        let due = match last_prune {
+                            None => true,
+                            Some(t) => t.elapsed() >= PRUNE_MIN_INTERVAL,
+                        };
+                        if due {
+                            let keep = keep_paths(&state, &targets);
+                            if !keep.is_empty() {
+                                on_keep(keep);
+                            }
+                            last_prune = Some(std::time::Instant::now());
+                        }
+
                         for t in targets {
                             on_target(t);
                         }
+
                         cfg.poll_secs.max(1)
                     } else {
                         // 拉取失败：清掉发现缓存，下一轮重新找。
@@ -1009,6 +1070,50 @@ mod tests {
             .map(|x| x.path.as_str())
             .collect();
         assert_eq!(rotation, vec!["/a/e3.mp4", "/a/e1.mp4"]);
+    }
+
+    /// 保留集必须包含**正在播**的那一集。
+    ///
+    /// `predict` 明确把 `current` 排除在外（正在播的不用预取），
+    /// 只拿预取目标当保留集会把正在播的视频当成「已播完」删掉——播放当场卡住。
+    #[test]
+    fn keep_paths_includes_the_playing_item() {
+        let library = vec![
+            lib("v1", r"H:\a", "e1.mp4", 100),
+            lib("v2", r"H:\a", "e2.mp4", 200),
+            lib("v3", r"H:\a", "e3.mp4", 300),
+        ];
+        // 正在播 v2（自动轮播）
+        let s = state(Some(cur_lib("v2")), &[], library, None);
+        let targets = predict(&s, 1);
+
+        assert!(
+            targets.iter().all(|t| t.path != "/a/e2.mp4"),
+            "预取目标里不该有正在播的那一集：{targets:?}"
+        );
+
+        let keep = keep_paths(&s, &targets);
+        assert!(
+            keep.contains("/a/e2.mp4"),
+            "保留集必须包含正在播的那一集，否则会被当成已播完删掉：{keep:?}"
+        );
+        for t in &targets {
+            assert!(keep.contains(&t.path), "预取目标也必须在保留集里");
+        }
+    }
+
+    /// 正在播的是点播视频（不在片库里）时，保留集退化为「只有预取目标」。
+    ///
+    /// 这时拿不到正在播的路径——但也绝不会误删，因为点播那集的路径
+    /// 不在片库里、`keep` 里没有它，而它**正在被读**，
+    /// 空闲阈值会保护它。
+    #[test]
+    fn keep_paths_without_library_current_is_targets_only() {
+        let library = vec![lib("v1", r"H:\a", "e1.mp4", 100)];
+        let s = state(Some(cur("v-unknown", None)), &[], library, None);
+        let targets = predict(&s, 1);
+        let keep = keep_paths(&s, &targets);
+        assert!(keep.iter().all(|p| p != "/a/e1.mp4" || targets.iter().any(|t| &t.path == p)));
     }
 
     /// 正在播轮播视频：下一集 = 当前下标 + 1。
