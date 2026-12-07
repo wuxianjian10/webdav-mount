@@ -666,6 +666,18 @@ pub fn is_stopped() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
+/// 本轮轮询结束后，「点播跟随」该处于什么状态。
+///
+/// 只有**真的拿到了点播状态**才让点播列表接管预取；其余情况（没开开关、
+/// 没有可用地址、拉取失败）一律交还给「同目录下一集」猜测兜底，不能两头都空。
+///
+/// **为什么必须是纯函数**：轮询循环每 5 秒跑一次，状态翻转会在日志里刷出
+/// 成对的重复行（实测 1 小时 1300 多行、占日志 90%）。把判定抽出来单测，
+/// 才能保证「稳定开着」时不会再产生无谓的翻转。
+pub fn follow_after_poll(enabled: bool, fetched: bool) -> bool {
+    enabled && fetched
+}
+
 /// 启动轮询线程。
 ///
 /// `settings` 每次轮询都重新读一遍（通过闭包），这样用户在界面上改了开关
@@ -707,10 +719,10 @@ where
                     break;
                 }
                 let cfg = read_settings();
-                // 默认先恢复「同目录下一集」猜测；只有本轮**真的拿到了点播状态**
-                // 才让缓存引擎关掉猜测。点播软件没启动 / 接口超时时不能两头都空——
-                // 那种情况下按文件名猜至少还能兜住「连播」场景。
-                on_follow(false);
+                // **不要**在这里无条件 `on_follow(false)`：
+                // 那样每轮都会产生一次「关 → 开」翻转，而缓存引擎只在值变化时打日志，
+                // 于是每 5 秒刷出一对重复行（实测 1 小时刷了 1300 多行，占日志 90%）。
+                // 改成只在「本轮真的拿不到点播状态」时才关——见下面各失败分支。
                 let wait = if cfg.enabled {
                     // 决定这一轮用哪个地址。
                     let url = if cfg.auto_discover {
@@ -739,11 +751,13 @@ where
                     };
 
                     if url.is_empty() {
+                        // 没地址可用：让「同目录下一集」猜测兜底，不能两头都空。
+                        on_follow(follow_after_poll(cfg.enabled, false));
                         1
                     } else if let Some(state) = fetch_state(&url) {
                         // 拿到状态了：接下来播什么由点播列表说了算，
                         // 缓存引擎那套「同目录下一集」猜测必须让位。
-                        on_follow(true);
+                        on_follow(follow_after_poll(cfg.enabled, true));
                         // 记住最近一次**自动轮播**播过的视频：接口没暴露轮播指针，
                         // 正在播点播且没有断点时，只能靠它推算轮播从哪继续。
                         if let Some(c) = &state.current {
@@ -821,11 +835,16 @@ where
                     } else {
                         // 拉取失败：清掉发现缓存，下一轮重新找。
                         // 点播软件重启后端口可能变，缓存住旧地址就永远连不上了。
+                        // 同时把预取交还给「同目录下一集」猜测——点播软件不在时
+                        // 按文件名猜至少还能兜住「连播」场景，不能两头都空。
                         discovered = None;
+                        on_follow(follow_after_poll(cfg.enabled, false));
                         cfg.poll_secs.max(1)
                     }
                 } else {
-                    // 没开启时别空转，1 秒醒一次只为及时响应开关
+                    // 没开启时别空转，1 秒醒一次只为及时响应开关。
+                    // 用户关掉了跟随 → 猜测预取必须恢复。
+                    on_follow(follow_after_poll(false, false));
                     1
                 };
 
@@ -1320,6 +1339,60 @@ mod tests {
             rotation_unknown_reason(&s, None, Some(0)).is_none(),
             "有快照指针就不该报未知"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // 点播跟随开关（防日志刷屏）
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn follow_stays_on_when_state_is_fetched_every_round() {
+        // 关键回归：稳定运行时每轮都拿到状态，跟随状态必须**一直是 true**，
+        // 不能每轮产生「关 → 开」翻转（那会在日志里刷出成对重复行）。
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            seen.push(follow_after_poll(true, true));
+        }
+        assert!(seen.iter().all(|&v| v), "稳定运行时应恒为 true：{seen:?}");
+
+        // 模拟缓存引擎的日志条件：只有相邻两次值不同才记一行。
+        let mut flips = 0;
+        for w in seen.windows(2) {
+            if w[0] != w[1] {
+                flips += 1;
+            }
+        }
+        assert_eq!(flips, 0, "稳定运行 10 轮不应产生任何翻转（否则就是刷屏）");
+    }
+
+    #[test]
+    fn follow_turns_off_when_state_cannot_be_fetched() {
+        // 点播软件没启动 / 接口超时：必须交还给「同目录下一集」猜测，不能两头都空。
+        assert!(!follow_after_poll(true, false));
+    }
+
+    #[test]
+    fn follow_is_off_when_user_disables_it() {
+        assert!(!follow_after_poll(false, true), "用户关掉开关时即使拉到状态也不该接管");
+        assert!(!follow_after_poll(false, false));
+    }
+
+    #[test]
+    fn follow_toggles_only_on_real_transitions() {
+        // 真实场景：点播软件启动 → 运行很久 → 退出。
+        // 只应在「启动」和「退出」两个时刻各翻转一次。
+        let mut seq = Vec::new();
+        for _ in 0..5 {
+            seq.push(follow_after_poll(true, false)); // 软件没开
+        }
+        for _ in 0..20 {
+            seq.push(follow_after_poll(true, true)); // 稳定运行
+        }
+        for _ in 0..5 {
+            seq.push(follow_after_poll(true, false)); // 软件退出
+        }
+        let flips = seq.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(flips, 2, "整个过程只应有 2 次翻转（开 + 关），实际 {flips} 次");
     }
 
     // -----------------------------------------------------------------
