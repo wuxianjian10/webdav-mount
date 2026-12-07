@@ -42,6 +42,16 @@ pub const APP_DIR: &str = "WebDAVMount";
 /// 便携模式标记文件名。
 pub const PORTABLE_MARKER: &str = "portable.txt";
 
+/// 原始 exe 所在目录（自举时由父进程写进环境变量传给子进程）。
+///
+/// **为什么需要**：内嵌运行时的单 exe 会自举——把自己复制到
+/// `<数据目录>/rt/<版本-哈希>/` 再从那里启动。子进程的 `current_exe()`
+/// 指向的是 rt 子目录，而用户双击的那个 exe 根本不在那儿，
+/// 便携判定就会失效并悄悄回落到 AppData。
+/// 父进程在自举前把这个变量设成「用户双击的那个 exe 的目录」，
+/// 子进程继承环境后就能拿到正确位置。
+pub const APP_DIR_ENV: &str = "WDM_APP_DIR";
+
 /// 判定某个目录是否应该走便携模式。
 ///
 /// 抽成独立函数是为了能脱离 `current_exe()` 做单元测试。
@@ -79,15 +89,33 @@ fn is_writable(dir: &Path) -> bool {
 fn portable_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
+        // 1. 自举出来的子进程：父进程已经把「用户双击的那个 exe 的目录」传过来了
+        if let Some(v) = std::env::var_os(APP_DIR_ENV) {
+            if !v.is_empty() {
+                let dir = PathBuf::from(&v);
+                if dir.is_dir() {
+                    if let Some(d) = decide_portable(&dir) {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+
+        // 2. 普通情况：当前 exe 所在目录
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?.to_path_buf();
-        let decided = decide_portable(&dir);
-        if let Some(d) = &decided {
-            tracing::info!("[路径] 便携模式：配置/缓存/日志/运行时全部放在 {}", d.display());
-        }
-        decided
+        decide_portable(&dir)
     })
     .clone()
+}
+
+/// 便携模式的数据根目录（供启动日志展示）。
+///
+/// **这里故意不打日志**：首次调用发生在 `main` 读配置的时候，
+/// 那时 tracing 还没初始化，写出去的日志会被丢掉。
+/// 所以状态统一由 `main` 在日志初始化之后打一次。
+pub fn portable_root() -> Option<PathBuf> {
+    portable_dir()
 }
 
 /// 是否处于便携模式（供界面展示与测试用）。

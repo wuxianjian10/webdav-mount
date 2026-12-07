@@ -131,6 +131,13 @@ pub fn bootstrap() -> Result<()> {
     let target_exe = dir.join(APP_EXE_NAME);
     copy_self(&current, &target_exe)?;
 
+    // 子进程跑在 rt\<版本>\ 里，`current_exe()` 不再是用户双击的那个 exe。
+    // 便携模式判定要看的是「用户双击的那个 exe 在哪」，所以把原始目录传过去。
+    // CreateProcessW 的 lpEnvironment 传 None → 子进程继承父进程环境。
+    if let Some(parent) = current.parent() {
+        std::env::set_var(crate::paths::APP_DIR_ENV, parent);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command_line = build_command_line(&target_exe, &args);
 

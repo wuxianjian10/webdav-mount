@@ -41,6 +41,19 @@ fn main() {
     );
     tracing::info!("DPAPI 可用：{}", webdav_mount::dpapi::is_available());
 
+    // 便携模式的判定发生在上面读配置的时候，那时 tracing 还没初始化，
+    // 所以判定时打的日志会被丢掉——在这里补打一次，让日志里能看出数据放在哪。
+    match webdav_mount::paths::portable_root() {
+        Some(dir) => tracing::info!(
+            "[路径] 便携模式：配置/缓存/日志/运行时全部放在 {}",
+            dir.display()
+        ),
+        None => tracing::info!(
+            "[路径] 普通模式：数据放在 AppData（{}）",
+            webdav_mount::paths::app_data_dir().display()
+        ),
+    }
+
     // ---- 单 exe 自举 ----
     //
     // 必须在获取单实例锁**之前**：子进程要自己拿锁。
