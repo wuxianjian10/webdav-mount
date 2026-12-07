@@ -1,6 +1,6 @@
 [package]
 name = "webdav-mount"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "把 WebDAV 挂载为本地盘符（WinFsp + WinUI 3 玻璃模糊界面）"
 

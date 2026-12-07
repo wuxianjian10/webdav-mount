@@ -277,7 +277,17 @@ pub struct ReadCache {
     /// 已经为哪些「当前文件」投递过下一集预取，避免每读一次都投一次。
     next_episode_fired: Mutex<HashSet<String>>,
     /// 已经为哪些路径投递过「点播列表」预取，避免每轮轮询都重复投递。
-    playlist_fired: Mutex<HashSet<String>>,
+    ///
+    /// 与预取线程**共享**同一个 `Arc`：整份预取任务跑完（无论成败）必须摘掉，
+    /// 否则这个路径在进程生命周期内**永远**不会再被投递——
+    /// 队列满时被丢弃、让路中断、块被 LRU 淘汰，全都补不回来。
+    playlist_fired: Arc<Mutex<HashSet<String>>>,
+    /// 点播跟随是否已开启。
+    ///
+    /// 开启时**关闭「同目录下一集」按文件名猜**的那套预取：
+    /// 点播软件已经明确给出接下来播什么，再猜一次就是白拉几 GB，
+    /// 而且猜出来的往往不是真正要播的那一集。
+    playlist_follow: AtomicBool,
     /// 服务端不支持 Range 时置位，之后不再反复尝试。
     no_range: AtomicBool,
     /// 已警告过「不支持 Range」，避免刷屏。
@@ -322,7 +332,8 @@ impl ReadCache {
             read_state: Mutex::new(HashMap::new()),
             pending: Arc::new(Mutex::new(HashSet::new())),
             next_episode_fired: Mutex::new(HashSet::new()),
-            playlist_fired: Mutex::new(HashSet::new()),
+            playlist_fired: Arc::new(Mutex::new(HashSet::new())),
+            playlist_follow: AtomicBool::new(false),
             no_range: AtomicBool::new(false),
             no_range_warned: AtomicBool::new(false),
             job_tx: Some(tx),
@@ -764,18 +775,38 @@ impl ReadCache {
                         .collect()
                 };
                 if !blocks.is_empty() {
-                    self.enqueue(Job::Blocks {
+                    let queued = self.enqueue(Job::Blocks {
                         path: path.to_string(),
                         version: version.to_string(),
                         file_size,
-                        blocks,
+                        blocks: blocks.clone(),
                     });
+                    if !queued {
+                        // 任务被丢弃（队列满/已停止）：必须把这几块从 pending 里摘掉。
+                        // 否则它们会被永远当成「已在队列里」，之后再也不会被预取——
+                        // 顺序读预取就此静默失效。
+                        let mut pending = self.pending.lock();
+                        for bi in &blocks {
+                            pending.remove(&BlockId {
+                                path: path.to_string(),
+                                version: version.to_string(),
+                                index: *bi,
+                            });
+                        }
+                    }
                 }
             }
         }
 
         // 下一集预取
-        if self.cfg.prefetch_next_episode && file_size > 0 {
+        //
+        // 点播跟随开启时**不做**这套按文件名猜的预取：点播软件已经明确
+        // 给出接下来播什么（队列 / 轮播 / 续播点），猜出来的下一集往往
+        // 根本不会播，白白占掉几 GB 带宽和缓存空间。
+        if self.cfg.prefetch_next_episode
+            && file_size > 0
+            && !self.playlist_follow.load(Ordering::Relaxed)
+        {
             let progress = end as f64 / file_size as f64;
             if progress >= self.cfg.prefetch_threshold {
                 let file_name = crate::webdav::file_name_of(path);
@@ -791,10 +822,14 @@ impl ReadCache {
                             path,
                             progress * 100.0
                         );
-                        self.enqueue(Job::NextEpisode {
+                        let queued = self.enqueue(Job::NextEpisode {
                             current: path.to_string(),
                             dir,
                         });
+                        if !queued {
+                            // 投递失败要摘掉去重标记，否则这一集再也等不到预取。
+                            self.next_episode_fired.lock().remove(path);
+                        }
                     }
                 }
             }
@@ -803,14 +838,18 @@ impl ReadCache {
 
     /// 投递预取任务。队列满或已停止时静默丢弃——
     /// 预取是优化，不该阻塞或报错。
-    fn enqueue(&self, job: Job) {
-        let Some(tx) = &self.job_tx else { return };
+    ///
+    /// 返回是否真的投进去了。调用方需要据此决定「要不要把去重标记摘掉」：
+    /// 任务被丢弃时若不摘标记，这个目标在进程内就**永远**不会再被投递。
+    fn enqueue(&self, job: Job) -> bool {
+        let Some(tx) = &self.job_tx else { return false };
         match tx.try_send(job) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 tracing::trace!("预取队列已满，丢弃任务");
+                false
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -823,6 +862,7 @@ impl ReadCache {
         let stats = self.stats.clone();
         let pending = self.pending.clone();
         let index = self.index.clone();
+        let playlist_fired = self.playlist_fired.clone();
 
         // 并行预取线程数。
         //
@@ -854,6 +894,7 @@ impl ReadCache {
                     stats,
                     pending,
                     index,
+                    playlist_fired,
                     stop,
                 };
 
@@ -1186,12 +1227,23 @@ impl ReadCache {
     /// 2. **去重**。轮询是每几秒一次，不去重的话同一个文件会被反复投递，
     ///    队列被同一个任务塞满，真正需要的反而挤不进去。
     ///
+    /// ## 去重标记的生命周期
+    ///
+    /// 旧实现是「投过就永久标记」，结果这个路径在进程内**再也**不会被投递：
+    /// 队列满被丢弃、上游 5xx 中途放弃、块被 LRU 淘汰——全都补不回来。
+    /// 现在的规则是：
+    ///
+    /// - 投递失败 → 立刻摘标记，下一轮重试；
+    /// - 整份任务跑完（无论成败）→ 预取线程摘标记，下一轮可以补投；
+    /// - **已经整份在缓存里** → 不投递任务（省一次队列往返），
+    ///   标记照常摘掉，这样块被淘汰后下一轮还能补上。
+    ///
     /// `known_size` 只是提示；与 stat 结果不一致时以 stat 为准。
     pub fn prefetch_playlist_file(&self, path: &str, known_size: u64, reason: &str) {
         if path.is_empty() {
             return;
         }
-        // 去重：同一路径只投一次。块被淘汰后由读路径重新拉，不靠这里重投。
+        // 去重：正在预取中的路径直接跳过。
         {
             let mut fired = self.playlist_fired.lock();
             if !fired.insert(path.to_string()) {
@@ -1224,6 +1276,7 @@ impl ReadCache {
                 entry.size / (1024 * 1024),
                 self.cfg.prefetch_max_file_bytes / (1024 * 1024)
             );
+            self.playlist_fired.lock().remove(path);
             return;
         }
         let version = version_of(&entry);
@@ -1234,16 +1287,58 @@ impl ReadCache {
         }
         let _ = known_size;
 
+        // 已经整份在缓存里：不投递任务。
+        // 每 5 秒一轮的轮询里，这是最常见的情况——不去重的话同一个
+        // WholeFile 任务会被反复塞进队列，虽然块都会被跳过，但白占队列位置。
+        let bs = self.cfg.block_size as u64;
+        let total_blocks = entry.size.div_ceil(bs);
+        {
+            let idx = self.index.lock();
+            let all_cached = (0..total_blocks).all(|bi| {
+                idx.blocks.contains_key(&BlockId {
+                    path: path.to_string(),
+                    version: version.clone(),
+                    index: bi,
+                })
+            });
+            if all_cached {
+                tracing::debug!("点播预取（{reason}）：{path} 已整份在缓存中，无需投递");
+                drop(idx);
+                self.playlist_fired.lock().remove(path);
+                return;
+            }
+        }
+
         tracing::info!(
             "点播预取（{reason}）：{}（{} MiB）",
             path,
             entry.size / (1024 * 1024)
         );
-        self.enqueue(Job::WholeFile {
+        let queued = self.enqueue(Job::WholeFile {
             path: path.to_string(),
             version,
             file_size: entry.size,
         });
+        if !queued {
+            // 队列满 / 已停止：摘标记，否则这个目标永远等不到预取。
+            self.playlist_fired.lock().remove(path);
+        }
+    }
+
+    /// 点播跟随开关。开启时关闭「同目录下一集」的按文件名猜测预取。
+    pub fn set_playlist_follow(&self, on: bool) {
+        let was = self.playlist_follow.swap(on, Ordering::Relaxed);
+        if was != on {
+            tracing::info!(
+                "点播跟随{}：{}",
+                if on { "已开启" } else { "已关闭" },
+                if on {
+                    "改由点播列表决定预取目标，同目录下一集猜测已停用"
+                } else {
+                    "恢复同目录下一集猜测预取"
+                }
+            );
+        }
     }
 }
 
@@ -1275,6 +1370,11 @@ struct WorkerCtx {
     /// 与主线程共享的「已在队列里」集合，预取完一块就移除，
     /// 这样后续的顺序读能重新投递同一块（万一它被淘汰了）。
     pending: Arc<Mutex<HashSet<BlockId>>>,
+    /// 与主线程共享的「点播预取去重」集合。
+    ///
+    /// 整份任务跑完必须摘掉，否则这个路径在进程内永远不会再被投递——
+    /// 队列满被丢弃、让路中断、块被 LRU 淘汰，全都补不回来。
+    playlist_fired: Arc<Mutex<HashSet<String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -1343,6 +1443,9 @@ impl WorkerCtx {
                 let bs = self.cfg.block_size as u64;
                 let all: Vec<u64> = (0..file_size.div_ceil(bs)).collect();
                 self.prefetch_blocks(&path, &version, file_size, &all);
+                // 无论成败都摘掉去重标记：这一轮可能因为让路/上游故障只下了一部分，
+                // 下一轮点播轮询要能重新投递把剩下的补上。
+                self.playlist_fired.lock().remove(&path);
             }
             Job::NextEpisode { current, dir } => self.prefetch_next_episode(&current, &dir),
         }
@@ -2454,6 +2557,92 @@ mod tests {
             cache.stats.snapshot().prefetched_episodes,
             1,
             "同一文件多次越阈值只应触发一次"
+        );
+        cache.clear();
+    }
+
+    /// 点播跟随开启时，必须停掉「同目录下一集」的按文件名猜测。
+    ///
+    /// 回归依据（2026-12-07）：点播软件已经明确给出队列与轮播目标，
+    /// 引擎却还在按文件名猜「下一集」，白拉几 GB 而且往往猜错。
+    #[test]
+    fn playlist_follow_disables_next_episode_guess() {
+        let dir = temp_dir("followoff");
+        let src = Arc::new(FakeSource::new());
+        src.add("/E1.mp4", pattern(4096), Some("v"));
+        src.add("/E2.mp4", pattern(4096), Some("v"));
+
+        let mut cfg = small_cfg();
+        cfg.prefetch_next_episode = true;
+        cfg.prefetch_threshold = 0.1;
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.set_playlist_follow(true);
+        cache.read("/E1.mp4", "e:v", 4096, 0, 1024).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            src.requested_offsets("/E2.mp4").is_empty(),
+            "点播跟随开启时不应再按文件名猜下一集"
+        );
+        assert_eq!(cache.stats.snapshot().prefetched_episodes, 0);
+
+        // 关掉跟随后应立刻恢复猜测
+        cache.set_playlist_follow(false);
+        cache.read("/E1.mp4", "e:v", 4096, 1024, 1024).unwrap();
+        assert!(
+            wait_for(
+                || !src.requested_offsets("/E2.mp4").is_empty(),
+                2000
+            ),
+            "关闭跟随后应恢复同目录下一集预取"
+        );
+        cache.clear();
+    }
+
+    /// 点播预取的去重标记必须在任务跑完后释放，否则该路径永远补不回来。
+    #[test]
+    fn playlist_fired_is_released_after_job() {
+        let dir = temp_dir("firedrelease");
+        let src = Arc::new(FakeSource::new());
+        src.add("/E2.mp4", pattern(4096), Some("v"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+        cache.prefetch_playlist_file("/E2.mp4", 0, "queue");
+
+        assert!(
+            wait_for(|| cache.block_count() > 0, 2000),
+            "整份预取应已落地"
+        );
+        // 任务跑完后标记必须摘掉
+        assert!(
+            wait_for(
+                || !cache.playlist_fired.lock().contains("/E2.mp4"),
+                2000
+            ),
+            "任务完成后应释放去重标记，否则永远无法补投"
+        );
+
+        // 已整份在缓存里：再次投递不应再产生任何网络请求
+        let before = src.range_call_count();
+        cache.prefetch_playlist_file("/E2.mp4", 0, "queue");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(
+            src.range_call_count(),
+            before,
+            "已整份缓存的目标不应重复下载"
+        );
+
+        // 块被清掉后必须能重新预取（自愈）
+        cache.clear();
+        cache.prefetch_playlist_file("/E2.mp4", 0, "queue");
+        assert!(
+            wait_for(|| cache.block_count() > 0, 2000),
+            "缓存被清空后应能重新预取"
         );
         cache.clear();
     }

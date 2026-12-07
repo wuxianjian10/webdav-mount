@@ -259,6 +259,18 @@ pub struct AppSettings {
     #[serde(default)]
     pub playlist_app_path: String,
 
+    /// 点播软件的播放快照文件（`playback.json`）路径。
+    ///
+    /// **为什么需要它**：点播软件的 `/api/state` 没有暴露轮播指针
+    /// `libraryIndex`，正在播点播视频时，光靠接口算不出下一集轮播是哪一集。
+    /// 但点播软件自己会把指针落盘到 `<数据根>/data/playback.json`，
+    /// 那是它重启时恢复用的权威值。
+    ///
+    /// 留空时自动从点播软件进程所在目录探测（`data\playback.json`），
+    /// 探测不到就退回「只预取队列」，不会乱猜。
+    #[serde(default)]
+    pub playlist_state_file: String,
+
     /// 轮询间隔（秒）。
     #[serde(default = "default_playlist_poll_secs")]
     pub playlist_poll_secs: u64,
@@ -403,6 +415,7 @@ impl Default for AppSettings {
             playlist_auto_discover: true,
             playlist_process_names: String::new(),
             playlist_app_path: String::new(),
+            playlist_state_file: String::new(),
             playlist_poll_secs: default_playlist_poll_secs(),
             playlist_ahead: default_playlist_ahead(),
         }

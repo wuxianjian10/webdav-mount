@@ -102,6 +102,14 @@ fn main() {
             let caches = webdav_mount::mount::MountManager::global().caches();
             webdav_mount::playlist::dispatch(&target, &caches);
         },
+        // 点播跟随开关同步给缓存引擎：开启时停用「同目录下一集」猜测预取，
+        // 改由点播列表（队列 + 轮播 + 续播点）决定预取目标。
+        |enabled| {
+            let caches = webdav_mount::mount::MountManager::global().caches();
+            for c in &caches {
+                c.set_playlist_follow(enabled);
+            }
+        },
     );
 
     // ---- 健康摘要 ----
