@@ -101,6 +101,32 @@ const INDEX_FORMAT: u32 = 1;
 /// 可以接受。
 const FLUSH_EVERY_WRITES: u32 = 64;
 
+/// 点播预取的**重复投递冷却**。
+///
+/// ## 为什么需要它
+///
+/// 实测（2026-12-30）同一个文件被投递预取 **158 次**（E393）、141 次（E392），
+/// 每 10 秒一次，持续半小时以上。根因是「任务跑完立刻摘去重标记」：
+/// 缓存装不下整份文件时，块刚落地就被 LRU 淘汰，`all_cached` 永远为
+/// `false`，于是下一轮轮询又投一次——下载、写盘、淘汰、再下载，
+/// 一天写掉 19 GB 磁盘、淘汰 3855 块。
+///
+/// 冷却**不解决**「装不下」（那由 [`PREFETCH_BUDGET_RATIO`] 管），
+/// 它解决的是「刚跑完就又投」的抖动：同一路径两次投递至少隔这么久。
+const PREFETCH_REFIRE_COOLDOWN: Duration = Duration::from_secs(120);
+
+/// 点播预取的**预算比例**：预取占用的缓存不得超过上限的这个比例。
+///
+/// ## 为什么需要它
+///
+/// 预取目标总大小（实测 13.7 GiB）可能远超缓存上限（8 GiB）。
+/// 没有任何预算校验时，预取会把缓存**整个**占满并持续颠簸——
+/// 正在播的那集被挤掉、轮播目标被挤掉，只剩下「反复重下」这一个结果。
+///
+/// 留出余量（默认 0.8）是为了给「正在播的文件」和顺序读预取腾地方：
+/// 预取是锦上添花，前台读才是刚需。
+const PREFETCH_BUDGET_RATIO: f64 = 0.8;
+
 /// 内存索引。
 #[derive(Debug, Default)]
 struct Index {
@@ -290,6 +316,18 @@ pub struct ReadCache {
     /// 否则这个路径在进程生命周期内**永远**不会再被投递——
     /// 队列满时被丢弃、让路中断、块被 LRU 淘汰，全都补不回来。
     playlist_fired: Arc<Mutex<HashSet<String>>>,
+    /// 每个路径**上一次投递点播预取**的墙钟时间（冷却用）。
+    ///
+    /// 与 `playlist_fired` 是两件事：`fired` 防的是「同一时刻重复投递」，
+    /// 这个表防的是「任务刚跑完、下一轮轮询立刻又投」。
+    /// 实测没有冷却时同一集被投 158 次，见 [`PREFETCH_REFIRE_COOLDOWN`]。
+    playlist_last_fire: Mutex<HashMap<String, std::time::Instant>>,
+    /// 上游连续 5xx 时**暂停点播预取**的截止时间。
+    ///
+    /// 远端给不出数据时，预取每投递一次就是白打一次网络。
+    /// 实测 09:00–10:00 两个小时里 `offset=0` 同一块被重试 **3329 次**。
+    /// 前台读不受影响（用户在等），只有后台预取让路。
+    upstream_pause_until: Mutex<Option<std::time::Instant>>,
     /// 点播跟随是否已开启。
     ///
     /// 开启时**关闭「同目录下一集」按文件名猜**的那套预取：
@@ -342,6 +380,8 @@ impl ReadCache {
             pending: Arc::new(Mutex::new(HashSet::new())),
             next_episode_fired: Mutex::new(HashSet::new()),
             playlist_fired: Arc::new(Mutex::new(HashSet::new())),
+            playlist_last_fire: Mutex::new(HashMap::new()),
+            upstream_pause_until: Mutex::new(None),
             playlist_follow: AtomicBool::new(false),
             no_range: AtomicBool::new(false),
             no_range_warned: AtomicBool::new(false),
@@ -522,6 +562,19 @@ impl ReadCache {
                         }
                         DavError::Status { status, .. } if (500..600).contains(status) => {
                             self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                            // 上游连续故障 → 暂停后台预取。
+                            //
+                            // 实测 2026-12-30：09:00–10:00 两个小时里同一块被重试
+                            // 3329 次，其中绝大部分是后台预取白打的网络。
+                            // 远端给不出数据时，预取每投一次都是浪费——
+                            // 还会和前台读抢带宽，把「远端坏了」放大成「播放也卡」。
+                            //
+                            // **只挡后台**：前台读（用户在等）必须继续试。
+                            if let Some(g) = self.source.governor_snapshot() {
+                                if g.upstream_fails >= 3 {
+                                    self.pause_prefetch_for_upstream(30);
+                                }
+                            }
                         }
                         DavError::Throttled => {
                             self.stats.bg_yields.fetch_add(1, Ordering::Relaxed);
@@ -1151,6 +1204,8 @@ impl ReadCache {
         self.last_read_at.lock().clear();
         self.next_episode_fired.lock().clear();
         self.playlist_fired.lock().clear();
+        self.playlist_last_fire.lock().clear();
+        self.upstream_pause_until.lock().take();
         self.pending.lock().clear();
     }
 
@@ -1393,6 +1448,44 @@ impl ReadCache {
         if path.is_empty() {
             return;
         }
+
+        // ---- 第 1 道闸：上游故障熔断 ----
+        //
+        // 远端连续 5xx 时预取每投一次就是白打一次网络。实测 2026-12-30
+        // 09:00–10:00 两个小时里同一块被重试 3329 次。
+        //
+        // **只挡后台预取**：前台读（用户在等）必须继续试。
+        if let Some(until) = *self.upstream_pause_until.lock() {
+            if until > std::time::Instant::now() {
+                tracing::debug!(
+                    "点播预取（{reason}）：上游故障暂停中（剩余 {}s），跳过 {path}",
+                    until.saturating_duration_since(std::time::Instant::now()).as_secs()
+                );
+                return;
+            }
+        }
+
+        // ---- 第 2 道闸：重复投递冷却 ----
+        //
+        // 实测同一集被投 158 次（每 10 秒一次）。任务跑完立刻摘 `fired`
+        // 标记，下一轮又能投——缓存装不下时就变成无限重下。
+        {
+            let mut last = self.playlist_last_fire.lock();
+            let now = std::time::Instant::now();
+            if let Some(prev) = last.get(path) {
+                let since = now.saturating_duration_since(*prev);
+                if since < PREFETCH_REFIRE_COOLDOWN {
+                    tracing::debug!(
+                        "点播预取（{reason}）：{path} 距上次投递仅 {}s，冷却中（{}s）",
+                        since.as_secs(),
+                        PREFETCH_REFIRE_COOLDOWN.as_secs()
+                    );
+                    return;
+                }
+            }
+            last.insert(path.to_string(), now);
+        }
+
         // 去重：正在预取中的路径直接跳过。
         {
             let mut fired = self.playlist_fired.lock();
@@ -1442,17 +1535,55 @@ impl ReadCache {
         // WholeFile 任务会被反复塞进队列，虽然块都会被跳过，但白占队列位置。
         let bs = self.cfg.block_size as u64;
         let total_blocks = entry.size.div_ceil(bs);
+        let mut missing_bytes = 0u64;
         {
             let idx = self.index.lock();
-            let all_cached = (0..total_blocks).all(|bi| {
-                idx.blocks.contains_key(&BlockId {
+            let mut all_cached = true;
+            for bi in 0..total_blocks {
+                let have = idx.blocks.contains_key(&BlockId {
                     path: path.to_string(),
                     version: version.clone(),
                     index: bi,
-                })
-            });
+                });
+                if !have {
+                    all_cached = false;
+                    let start = bi * bs;
+                    missing_bytes += bs.min(entry.size.saturating_sub(start));
+                }
+            }
             if all_cached {
                 tracing::debug!("点播预取（{reason}）：{path} 已整份在缓存中，无需投递");
+                drop(idx);
+                self.playlist_fired.lock().remove(path);
+                return;
+            }
+
+            // ---- 第 3 道闸：预取预算 ----
+            //
+            // 预取目标总大小可能远超缓存上限（实测 13.7 GiB vs 8 GiB）。
+            // 不做预算校验时，预取会把缓存整个占满并持续颠簸：
+            // 正在播的那集被挤掉、轮播目标被挤掉，只剩「反复重下」。
+            //
+            // 预算 = 上限 × 比例 − 预取已占用的字节。
+            // 「预取已占用」只算**本路径之外**的块——本路径的缺口单独算，
+            // 否则同一个文件永远判定为超预算。
+            let budget = (self.cfg.max_bytes as f64 * PREFETCH_BUDGET_RATIO) as u64;
+            let used_by_prefetch: u64 = idx
+                .blocks
+                .iter()
+                .filter(|(id, _)| id.path != path)
+                .map(|(_, m)| m.size)
+                .sum();
+            let after = used_by_prefetch.saturating_add(missing_bytes);
+            if after > budget {
+                tracing::info!(
+                    "点播预取（{reason}）：跳过 {}（还缺 {} MiB，预取已占 {} MiB，预算 {} MiB）——\
+                     装不下就不下，避免缓存颠簸",
+                    crate::webdav::file_name_of(path),
+                    missing_bytes / (1024 * 1024),
+                    used_by_prefetch / (1024 * 1024),
+                    budget / (1024 * 1024)
+                );
                 drop(idx);
                 self.playlist_fired.lock().remove(path);
                 return;
@@ -1460,9 +1591,10 @@ impl ReadCache {
         }
 
         tracing::info!(
-            "点播预取（{reason}）：{}（{} MiB）",
+            "点播预取（{reason}）：{}（{} MiB，还缺 {} MiB）",
             path,
-            entry.size / (1024 * 1024)
+            entry.size / (1024 * 1024),
+            missing_bytes / (1024 * 1024)
         );
         let queued = self.enqueue(Job::WholeFile {
             path: path.to_string(),
@@ -1472,6 +1604,20 @@ impl ReadCache {
         if !queued {
             // 队列满 / 已停止：摘标记，否则这个目标永远等不到预取。
             self.playlist_fired.lock().remove(path);
+        }
+    }
+
+    /// 上游连续故障时暂停点播预取一段时间。
+    ///
+    /// 由读路径在**连续**遇到 5xx 时调用。前台读不受影响——
+    /// 用户在等，不能因为远端抖动就不给数据。
+    pub fn pause_prefetch_for_upstream(&self, secs: u64) {
+        let until = std::time::Instant::now() + Duration::from_secs(secs.max(1));
+        let mut slot = self.upstream_pause_until.lock();
+        // 只延长不缩短：多个读线程同时撞 5xx 时，先撞的不该被后撞的覆盖。
+        if slot.is_none_or(|u| u < until) {
+            *slot = Some(until);
+            tracing::info!("上游连续故障：后台点播预取暂停 {}s（前台读不受影响）", secs);
         }
     }
 
@@ -3246,6 +3392,314 @@ mod tests {
 
         assert_eq!(freed, 0, "正在预取的路径不能删");
         assert_eq!(cache.block_count(), 2);
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 缓存颠簸防护（v0.2.6）
+    //
+    // 实测 2026-12-30：预取目标 13.7 GiB vs 缓存上限 8 GiB，
+    // 同一集被投递 158 次、写盘 19 GB、淘汰 3855 块。
+    // -----------------------------------------------------------------
+
+    /// 同一路径在冷却期内不会被重复投递。
+    ///
+    /// 这是「任务跑完立刻摘 fired 标记 → 下一轮又投」的直接防线。
+    #[test]
+    fn playlist_refire_respects_cooldown() {
+        let dir = temp_dir("refire-cooldown");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 第一次投递
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        // 等任务跑完，fired 标记会被摘掉——这正是旧实现能无限重投的原因
+        assert!(
+            wait_for(|| !cache.playlist_fired.lock().contains("/ep.mp4"), 3000),
+            "任务跑完后应摘掉 fired 标记"
+        );
+
+        // 冷却期内立刻再投：必须被挡住
+        let before = src.range_call_count();
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        assert!(
+            !cache.playlist_fired.lock().contains("/ep.mp4"),
+            "冷却期内不应重新投递"
+        );
+        assert_eq!(
+            src.range_call_count(),
+            before,
+            "冷却期内不应产生新的网络请求"
+        );
+        cache.clear();
+    }
+
+    /// 冷却表人为拨到过去之后，允许重新投递。
+    ///
+    /// 反向断言：不能因为加了冷却就「永远不补投」——
+    /// 块被淘汰后必须还能补回来。
+    #[test]
+    fn playlist_refire_allowed_after_cooldown_expires() {
+        let dir = temp_dir("refire-expired");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        assert!(wait_for(
+            || !cache.playlist_fired.lock().contains("/ep.mp4"),
+            3000
+        ));
+
+        // 模拟「块被 LRU 淘汰」：把索引里这个路径的块全摘掉。
+        // 不这么做的话第二次投递会走 `all_cached` 早退，
+        // 测出来的就不是冷却到期、而是「已缓存」。
+        {
+            let mut idx = cache.index.lock();
+            let gone: Vec<BlockId> = idx
+                .blocks
+                .keys()
+                .filter(|id| id.path == "/ep.mp4")
+                .cloned()
+                .collect();
+            for id in gone {
+                idx.remove(&id);
+            }
+        }
+        assert_eq!(cache.block_count(), 0, "应已模拟出「块被淘汰」的状态");
+
+        // 把上次投递时间拨到很久以前，模拟冷却到期
+        cache.playlist_last_fire.lock().insert(
+            "/ep.mp4".to_string(),
+            std::time::Instant::now() - PREFETCH_REFIRE_COOLDOWN - Duration::from_secs(1),
+        );
+
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        assert!(
+            cache.playlist_fired.lock().contains("/ep.mp4"),
+            "冷却到期后应允许补投，否则块被淘汰后永远补不回来"
+        );
+        cache.clear();
+    }
+
+    /// 预取超预算时跳过投递。
+    ///
+    /// 缓存上限 64 KiB、预算 80% = 51 KiB；另一个文件先占满 48 KiB，
+    /// 再预取 32 KiB 的文件就超预算了。
+    #[test]
+    fn playlist_prefetch_skipped_when_over_budget() {
+        let dir = temp_dir("over-budget");
+        let src = Arc::new(FakeSource::new());
+        src.add("/big.mp4", pattern(48 * 1024), Some("v1"));
+        src.add("/next.mp4", pattern(32 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024;
+        cfg.prefetch_max_file_bytes = 1024 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 先把 big 整份读进缓存（48 KiB）
+        cache.read("/big.mp4", "e:v1", 48 * 1024, 0, 48 * 1024).unwrap();
+        assert_eq!(cache.block_count(), 48);
+
+        // 预算 = 64 KiB × 0.8 = 51.2 KiB；已占 48 KiB，再加 32 KiB = 80 KiB > 预算
+        let before = src.range_call_count();
+        cache.prefetch_playlist_file("/next.mp4", 32 * 1024, "rotation");
+
+        assert!(
+            !cache.playlist_fired.lock().contains("/next.mp4"),
+            "超预算时不应投递"
+        );
+        assert_eq!(
+            src.range_call_count(),
+            before,
+            "超预算时一个网络请求都不该发"
+        );
+        cache.clear();
+    }
+
+    /// 预算充足时正常投递——反向断言，不能把预取彻底废掉。
+    #[test]
+    fn playlist_prefetch_allowed_within_budget() {
+        let dir = temp_dir("within-budget");
+        let src = Arc::new(FakeSource::new());
+        src.add("/small.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 缓存空着，4096 字节远小于预算 51 KiB
+        cache.prefetch_playlist_file("/small.mp4", 4096, "rotation");
+        assert!(
+            wait_for(|| cache.block_count() > 0, 3000),
+            "预算充足时应正常预取"
+        );
+        cache.clear();
+    }
+
+    /// 本路径已缓存的块不计入「已占用预算」——否则同一文件永远判定超预算。
+    #[test]
+    fn playlist_budget_excludes_own_cached_blocks() {
+        let dir = temp_dir("budget-self");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(16 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 先缓存前 8 KiB（8 块）
+        cache.read("/ep.mp4", "e:v1", 16 * 1024, 0, 8 * 1024).unwrap();
+        assert_eq!(cache.block_count(), 8);
+
+        // 预算 51.2 KiB；本路径的 8 KiB 不算「已占用」，缺口 8 KiB → 应放行
+        cache.prefetch_playlist_file("/ep.mp4", 16 * 1024, "rotation");
+        assert!(
+            cache.playlist_fired.lock().contains("/ep.mp4"),
+            "本路径已缓存的块不应把自己挡在预算外"
+        );
+        cache.clear();
+    }
+
+    /// 上游故障暂停期间不投递预取。
+    #[test]
+    fn playlist_prefetch_paused_during_upstream_outage() {
+        let dir = temp_dir("upstream-pause");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.pause_prefetch_for_upstream(30);
+        let before = src.range_call_count();
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+
+        assert!(
+            !cache.playlist_fired.lock().contains("/ep.mp4"),
+            "上游故障暂停期间不应投递"
+        );
+        assert_eq!(src.range_call_count(), before, "暂停期间不应发网络请求");
+        cache.clear();
+    }
+
+    /// 暂停到期后恢复投递——不能「一次故障永久停摆」。
+    #[test]
+    fn playlist_prefetch_resumes_after_pause_expires() {
+        let dir = temp_dir("upstream-resume");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 手动把截止时间拨到过去
+        *cache.upstream_pause_until.lock() =
+            Some(std::time::Instant::now() - Duration::from_secs(1));
+
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        assert!(
+            cache.playlist_fired.lock().contains("/ep.mp4"),
+            "暂停到期后应恢复预取，否则一次故障就永久停摆"
+        );
+        cache.clear();
+    }
+
+    /// 暂停只延长不缩短：多个读线程同时撞 5xx 时不能互相覆盖。
+    #[test]
+    fn upstream_pause_only_extends() {
+        let dir = temp_dir("pause-extend");
+        let src = Arc::new(FakeSource::new());
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.pause_prefetch_for_upstream(300);
+        let long = *cache.upstream_pause_until.lock();
+
+        // 后来的短暂停不应把 300s 缩成 30s
+        cache.pause_prefetch_for_upstream(30);
+        let after = *cache.upstream_pause_until.lock();
+
+        assert_eq!(long, after, "暂停只应延长，不应被后来的短值覆盖");
+        cache.clear();
+    }
+
+    /// clear() 必须把冷却表和暂停标记一起清掉。
+    ///
+    /// 否则用户「清空缓存」之后预取还是被旧的冷却挡着，
+    /// 表现成「清了缓存反而什么都不预取了」。
+    #[test]
+    fn clear_resets_cooldown_and_pause() {
+        let dir = temp_dir("clear-resets");
+        let src = Arc::new(FakeSource::new());
+        src.add("/ep.mp4", pattern(4096), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.prefetch_playlist_file("/ep.mp4", 4096, "rotation");
+        cache.pause_prefetch_for_upstream(300);
+        assert!(!cache.playlist_last_fire.lock().is_empty());
+        assert!(cache.upstream_pause_until.lock().is_some());
+
+        cache.clear();
+
+        assert!(
+            cache.playlist_last_fire.lock().is_empty(),
+            "clear 后冷却表必须清空"
+        );
+        assert!(
+            cache.upstream_pause_until.lock().is_none(),
+            "clear 后上游暂停必须解除"
+        );
+    }
+
+    /// 颠簸回归：反复轮询同一个装不下的目标，磁盘写入必须收敛。
+    ///
+    /// 这是本次修复的核心断言——旧实现在这个场景下会无限重下。
+    #[test]
+    fn repeated_polls_do_not_thrash_when_cache_too_small() {
+        let dir = temp_dir("no-thrash");
+        let src = Arc::new(FakeSource::new());
+        // 目标 32 KiB，但缓存上限只有 16 KiB（预算 12.8 KiB）
+        src.add("/big.mp4", pattern(32 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 16 * 1024;
+        cfg.prefetch_max_file_bytes = 1024 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 模拟 20 轮轮询
+        for _ in 0..20 {
+            cache.prefetch_playlist_file("/big.mp4", 32 * 1024, "rotation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 等最后一轮任务跑完
+        std::thread::sleep(Duration::from_millis(300));
+
+        let calls = src.range_call_count();
+        assert!(
+            calls <= 64,
+            "装不下时反复轮询不应持续重下（实际发了 {calls} 个请求，预期 ≤64）"
+        );
         cache.clear();
     }
 }
