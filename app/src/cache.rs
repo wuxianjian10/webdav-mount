@@ -127,6 +127,54 @@ const PREFETCH_REFIRE_COOLDOWN: Duration = Duration::from_secs(120);
 /// 预取是锦上添花，前台读才是刚需。
 const PREFETCH_BUDGET_RATIO: f64 = 0.8;
 
+/// 预取预算的**占用**怎么算：只统计保留集里的块，还是统计全部块。
+///
+/// ## 为什么不能算全部
+///
+/// 统计全部块时，**已播完但还没清理的垃圾**会占掉预取预算：
+/// 垃圾占预算 → 新预取被判定「装不下」而跳过 → 垃圾自己又因为
+/// 「没人催」一直不被清 → 死锁。实测（2026-12-30）E196 因此被连续
+/// 跳过 33 次、停摆 1 小时 4 分钟。
+///
+/// 只算保留集时，垃圾不占预算，新预取能正常投递；而垃圾会在下一轮
+/// [`ReadCache::prune_finished`] 里被删掉，空间自然就腾出来了。
+///
+/// `keep` 为空（还没拿到过点播状态）时退化为 `All`——
+/// 那时不知道哪些是垃圾，宁可保守。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetScope {
+    /// 全部块都算占用（保守，等于旧行为）。
+    All,
+    /// 只算保留集里的块；`keep` 之外的块视为垃圾，不占预算。
+    KeepOnly,
+}
+
+/// 按给定口径算「预取已占用」的字节数。
+///
+/// 抽成纯函数是为了能直接写回归测试——这个口径算错的后果是
+/// 「缓存停摆」，而停摆只在真实流量下才暴露。
+///
+/// - `this_path` 的块**永远不算**：本路径的缺口由调用方单独算进去，
+///   否则同一个文件会永远判定为超预算（它自己越下越占，越占越不让下）。
+pub(crate) fn budget_used_bytes(
+    blocks: &HashMap<BlockId, BlockMeta>,
+    keep: &HashSet<String>,
+    this_path: &str,
+    scope: BudgetScope,
+) -> u64 {
+    blocks
+        .iter()
+        .filter(|(id, _)| id.path != this_path)
+        .filter(|(id, _)| match scope {
+            BudgetScope::All => true,
+            // 保留集为空时不知道哪些是垃圾，退回保守口径。
+            BudgetScope::KeepOnly if keep.is_empty() => true,
+            BudgetScope::KeepOnly => keep.contains(&id.path),
+        })
+        .map(|(_, m)| m.size)
+        .sum()
+}
+
 /// 内存索引。
 #[derive(Debug, Default)]
 struct Index {
@@ -334,6 +382,17 @@ pub struct ReadCache {
     /// 点播软件已经明确给出接下来播什么，再猜一次就是白拉几 GB，
     /// 而且猜出来的往往不是真正要播的那一集。
     playlist_follow: AtomicBool,
+    /// 最近一次从点播状态拿到的**保留集**（正在播 + 即将播的路径）。
+    ///
+    /// 预取预算闸靠它区分「该留的」和「垃圾」：
+    /// 不在保留集里的块是**已播完、等着被清理**的垃圾，
+    /// 它们不该占用预取预算——否则垃圾会把新预取挤掉，
+    /// 垃圾自己又因为「没人催」而一直不被清，形成死锁。
+    ///
+    /// 实测（2026-12-30）：E196 因为垃圾占满预算被连续跳过 33 次、
+    /// 停摆 1 小时 4 分钟。空集表示还没拿到过点播状态，
+    /// 这时预算闸退化为「全部块都算占用」的保守口径。
+    keep_hint: Mutex<HashSet<String>>,
     /// 服务端不支持 Range 时置位，之后不再反复尝试。
     no_range: AtomicBool,
     /// 已警告过「不支持 Range」，避免刷屏。
@@ -383,6 +442,7 @@ impl ReadCache {
             playlist_last_fire: Mutex::new(HashMap::new()),
             upstream_pause_until: Mutex::new(None),
             playlist_follow: AtomicBool::new(false),
+            keep_hint: Mutex::new(HashSet::new()),
             no_range: AtomicBool::new(false),
             no_range_warned: AtomicBool::new(false),
             job_tx: Some(tx),
@@ -997,6 +1057,21 @@ impl ReadCache {
         self.index.lock().blocks.len()
     }
 
+    /// 只更新**保留集提示**，不做任何清理。
+    ///
+    /// 预算闸靠保留集区分「该留的」和「垃圾」。轮询每 5 秒一轮，
+    /// 保留集必须跟着刷新——否则预算闸会拿 60 秒前的旧保留集去判断，
+    /// 把刚播完的那一集仍当成「该留的」而算进占用。
+    ///
+    /// 与 [`Self::prune_finished`] 分开是因为两者频率不同：
+    /// 这个每轮都调（只是覆盖一个 `HashSet`，极便宜），
+    /// 清理要扫索引 + stat 磁盘，由调用方自己节流。
+    pub fn set_keep_hint(&self, keep: &HashSet<String>) {
+        let mut hint = self.keep_hint.lock();
+        hint.clear();
+        hint.extend(keep.iter().cloned());
+    }
+
     /// 按点播状态**主动**清理已经播完的缓存。
     ///
     /// ## 为什么必须有这一层
@@ -1029,6 +1104,15 @@ impl ReadCache {
     pub fn prune_finished(&self, keep: &HashSet<String>, min_idle: Duration) -> u64 {
         if keep.is_empty() {
             return 0;
+        }
+
+        // 记下保留集，预算闸靠它区分「该留的」和「垃圾」。
+        // 加锁顺序必须与预算闸一致（都是「keep_hint → 索引」），
+        // 两处顺序相反就是经典死锁。这里先取 keep_hint 再取索引。
+        {
+            let mut hint = self.keep_hint.lock();
+            hint.clear();
+            hint.extend(keep.iter().cloned());
         }
 
         // 分阶段取快照，**不嵌套持锁**——清理一分钟才跑一次，
@@ -1536,6 +1620,16 @@ impl ReadCache {
         let bs = self.cfg.block_size as u64;
         let total_blocks = entry.size.div_ceil(bs);
         let mut missing_bytes = 0u64;
+        // 保留集必须在取索引锁**之前**读出来。
+        // 预算闸的加锁顺序是「索引 → keep_hint」，`prune_finished` 是
+        // 「keep_hint → 索引」；两处顺序相反就是经典死锁。
+        let keep = self.keep_hint.lock().clone();
+        let scope = if keep.is_empty() {
+            BudgetScope::All
+        } else {
+            BudgetScope::KeepOnly
+        };
+        let mut over_budget = false;
         {
             let idx = self.index.lock();
             let mut all_cached = true;
@@ -1567,13 +1661,12 @@ impl ReadCache {
             // 预算 = 上限 × 比例 − 预取已占用的字节。
             // 「预取已占用」只算**本路径之外**的块——本路径的缺口单独算，
             // 否则同一个文件永远判定为超预算。
+            //
+            // 占用只算**保留集里的块**：保留集之外的是已播完的垃圾，
+            // 它们不该占预算，否则「垃圾占预算 → 预取跳过 → 垃圾没人催 →
+            // 一直不清」会把自己锁死（实测 E196 停摆 1 小时 4 分钟）。
             let budget = (self.cfg.max_bytes as f64 * PREFETCH_BUDGET_RATIO) as u64;
-            let used_by_prefetch: u64 = idx
-                .blocks
-                .iter()
-                .filter(|(id, _)| id.path != path)
-                .map(|(_, m)| m.size)
-                .sum();
+            let used_by_prefetch = budget_used_bytes(&idx.blocks, &keep, path, scope);
             let after = used_by_prefetch.saturating_add(missing_bytes);
             if after > budget {
                 tracing::info!(
@@ -1584,10 +1677,29 @@ impl ReadCache {
                     used_by_prefetch / (1024 * 1024),
                     budget / (1024 * 1024)
                 );
-                drop(idx);
-                self.playlist_fired.lock().remove(path);
-                return;
+                over_budget = true;
             }
+        }
+
+        if over_budget {
+            // 装不下时**立刻**清一次垃圾再走。
+            //
+            // 平时清理由轮询线程按 `min_idle` 节流（默认 60 秒），
+            // 但「预取被拒」说明空间已经紧张到影响功能了——
+            // 这时候等下一轮就是白等，垃圾占着的空间本来也该腾出来。
+            // 这里传 `Duration::ZERO`：保留集之外的块立刻删。
+            // 保留集本身一个字都不会动，安全性由 `prune_finished` 保证。
+            if !keep.is_empty() {
+                let freed = self.prune_finished(&keep, Duration::ZERO);
+                if freed > 0 {
+                    tracing::info!(
+                        "预取被拒后紧急清理：释放 {} MiB，下一轮重新评估",
+                        freed / (1024 * 1024)
+                    );
+                }
+            }
+            self.playlist_fired.lock().remove(path);
+            return;
         }
 
         tracing::info!(
@@ -3699,6 +3811,265 @@ mod tests {
         assert!(
             calls <= 64,
             "装不下时反复轮询不应持续重下（实际发了 {calls} 个请求，预期 ≤64）"
+        );
+        cache.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // 预算口径：垃圾不能占预取预算（v0.2.7）
+    // -----------------------------------------------------------------
+
+    /// 造一个只含单块的索引条目。
+    fn one_block(path: &str, index: u64, size: u64) -> (BlockId, BlockMeta) {
+        (
+            BlockId {
+                path: path.to_string(),
+                version: "v1".to_string(),
+                index,
+            },
+            BlockMeta {
+                file: format!("{path}-{index}.blk"),
+                size,
+                last_access: index + 1,
+            },
+        )
+    }
+
+    /// **核心回归**：保留集之外的垃圾不占预取预算。
+    ///
+    /// 实测（2026-12-30）旧口径把垃圾算进占用，E196 被连续跳过 33 次、
+    /// 停摆 1 小时 4 分钟——垃圾占预算 → 预取跳过 → 垃圾没人催 → 一直不清。
+    #[test]
+    fn garbage_does_not_consume_prefetch_budget() {
+        let mut blocks = HashMap::new();
+        for (id, meta) in [
+            one_block("/keep.mp4", 0, 100),
+            one_block("/garbage.mp4", 0, 900),
+        ] {
+            blocks.insert(id, meta);
+        }
+        let keep: HashSet<String> = ["/keep.mp4".to_string()].into_iter().collect();
+
+        // 旧口径：全部块都算，垃圾的 900 会被算进去。
+        let all = budget_used_bytes(&blocks, &keep, "/new.mp4", BudgetScope::All);
+        assert_eq!(all, 1000, "All 口径应统计全部块");
+
+        // 新口径：只算保留集，垃圾不占预算。
+        let keep_only = budget_used_bytes(&blocks, &keep, "/new.mp4", BudgetScope::KeepOnly);
+        assert_eq!(
+            keep_only, 100,
+            "保留集之外的垃圾不该占预取预算，否则会把新预取挤掉"
+        );
+    }
+
+    /// 本路径自己的块永远不算占用。
+    ///
+    /// 否则同一个文件会永远判定为超预算：它自己越下越占，越占越不让下。
+    #[test]
+    fn own_blocks_never_count_against_budget() {
+        let mut blocks = HashMap::new();
+        for i in 0..4 {
+            let (id, meta) = one_block("/self.mp4", i, 100);
+            blocks.insert(id, meta);
+        }
+        let keep: HashSet<String> = ["/self.mp4".to_string()].into_iter().collect();
+
+        assert_eq!(
+            budget_used_bytes(&blocks, &keep, "/self.mp4", BudgetScope::KeepOnly),
+            0,
+            "本路径的块不能算进占用"
+        );
+    }
+
+    /// 保留集为空时退回保守口径（等于旧行为）。
+    ///
+    /// 没拿到过点播状态时不知道哪些是垃圾，宁可保守——
+    /// 这时乱删缓存比少预取危险得多。
+    #[test]
+    fn empty_keep_falls_back_to_conservative_scope() {
+        let mut blocks = HashMap::new();
+        let (id, meta) = one_block("/whatever.mp4", 0, 500);
+        blocks.insert(id, meta);
+
+        let empty: HashSet<String> = HashSet::new();
+        assert_eq!(
+            budget_used_bytes(&blocks, &empty, "/new.mp4", BudgetScope::KeepOnly),
+            500,
+            "保留集为空时应退回保守口径，把全部块都算进去"
+        );
+    }
+
+    /// 端到端：垃圾塞满缓存时，新预取**不被**垃圾挡住。
+    ///
+    /// 这是「缓存顶到 8G 就不工作了」那个问题的直接回归测试。
+    /// 旧口径下垃圾算进占用，48 KiB 垃圾 + 4 KiB 新目标会超 51.2 KiB 预算，
+    /// 新预取被跳过；新口径只算保留集，垃圾不占预算。
+    #[test]
+    fn prefetch_proceeds_when_only_garbage_fills_the_cache() {
+        let dir = temp_dir("garbage-budget");
+        let src = Arc::new(FakeSource::new());
+        // 垃圾文件几乎占满预算，新目标只有 4 KiB。
+        src.add("/garbage.mp4", pattern(48 * 1024), Some("v1"));
+        src.add("/next.mp4", pattern(4 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024; // 预算 = 51.2 KiB
+        cfg.prefetch_max_file_bytes = 1024 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        // 先把垃圾整份读进缓存。
+        cache.read("/garbage.mp4", "e:v1", 48 * 1024, 0, 48 * 1024)
+            .unwrap();
+        assert!(cache.used_bytes() > 40 * 1024, "垃圾应已占住缓存");
+
+        // 告诉缓存：只有 /next.mp4 该留，garbage 是垃圾。
+        let keep: HashSet<String> = ["/next.mp4".to_string()].into_iter().collect();
+        cache.set_keep_hint(&keep);
+
+        cache.prefetch_playlist_file("/next.mp4", 4 * 1024, "queue");
+
+        // 关键断言：垃圾占着 48 KiB，新预取**照样**能投出去。
+        assert!(
+            wait_for(|| src.requested_offsets("/next.mp4").len() > 0, 3000),
+            "垃圾不该挡住新预取——预算只算保留集"
+        );
+        cache.clear();
+    }
+
+    /// 保留集自己就超预算时，预取被拒会**立刻**清掉垃圾。
+    ///
+    /// 这条覆盖「预取被拒 → 紧急清理」那条路径：不靠 60 秒节流，
+    /// 也不等空闲阈值，当场把保留集之外的块删掉腾空间。
+    #[test]
+    fn rejected_prefetch_emergency_prunes_garbage() {
+        let dir = temp_dir("emergency");
+        let src = Arc::new(FakeSource::new());
+        // 保留集里两集就超预算了，垃圾另有 16 KiB。
+        src.add("/keep1.mp4", pattern(32 * 1024), Some("v1"));
+        src.add("/keep2.mp4", pattern(32 * 1024), Some("v1"));
+        src.add("/garbage.mp4", pattern(16 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024; // 预算 = 51.2 KiB
+        cfg.prefetch_max_file_bytes = 1024 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        for p in ["/keep1.mp4", "/keep2.mp4", "/garbage.mp4"] {
+            let n = if p == "/garbage.mp4" { 16 * 1024 } else { 32 * 1024 };
+            cache.read(p, "e:v1", n as u64, 0, n as u64).unwrap();
+        }
+
+        let keep: HashSet<String> = ["/keep1.mp4".to_string(), "/keep2.mp4".to_string()]
+            .into_iter()
+            .collect();
+        cache.set_keep_hint(&keep);
+
+        // 保留集 64 KiB > 预算 51.2 KiB → 必然被拒 → 应触发紧急清理。
+        cache.prefetch_playlist_file("/keep1.mp4", 32 * 1024, "queue");
+
+        // 垃圾被清掉了（保留集两个文件不能动）。
+        assert!(
+            wait_for(|| cache.used_bytes() <= 64 * 1024, 3000),
+            "预取被拒时应立刻清掉垃圾（当前占用 {} 字节）",
+            cache.used_bytes()
+        );
+        assert!(
+            cache.read("/keep1.mp4", "e:v1", 32 * 1024, 0, 1024).is_ok(),
+            "保留集里的文件必须还能读"
+        );
+        cache.clear();
+    }
+
+    /// 保留集里的文件一个字节都不能删——即使紧急清理。
+    ///
+    /// 紧急清理传的是 `Duration::ZERO`（不等空闲），这是最危险的一条路径，
+    /// 必须有测试钉住「保留集绝对不动」。
+    #[test]
+    fn emergency_prune_never_touches_the_keep_set() {
+        let dir = temp_dir("emergency-keep");
+        let src = Arc::new(FakeSource::new());
+        src.add("/keep.mp4", pattern(8 * 1024), Some("v1"));
+        src.add("/gone.mp4", pattern(8 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.read("/keep.mp4", "e:v1", 8 * 1024, 0, 8 * 1024).unwrap();
+        cache.read("/gone.mp4", "e:v1", 8 * 1024, 0, 8 * 1024).unwrap();
+        assert_eq!(cache.block_count(), 16);
+
+        let keep: HashSet<String> = ["/keep.mp4".to_string()].into_iter().collect();
+        // 空闲阈值为 0 —— 最激进的情况。
+        let freed = cache.prune_finished(&keep, Duration::ZERO);
+
+        assert!(freed > 0, "保留集之外的文件应被清掉");
+        assert_eq!(
+            cache.block_count(),
+            8,
+            "保留集里的 /keep.mp4 必须一个字节都不动"
+        );
+        // 还在缓存里 → 再读一次必须命中，不该再发网络请求。
+        let before = src.range_call_count();
+        cache.read("/keep.mp4", "e:v1", 8 * 1024, 0, 8 * 1024).unwrap();
+        assert_eq!(
+            src.range_call_count(),
+            before,
+            "保留集里的文件被删了——这是致命 bug，播放会当场卡住"
+        );
+        cache.clear();
+    }
+
+    /// `set_keep_hint` 必须真的更新预算口径。
+    ///
+    /// 保留集每 5 秒刷新一次；如果这个接口没生效，预算闸会一直拿
+    /// 旧保留集判断，刚播完的那一集会被继续算进占用——等于没修。
+    #[test]
+    fn set_keep_hint_updates_the_budget_scope() {
+        let dir = temp_dir("keep-hint");
+        let src = Arc::new(FakeSource::new());
+        src.add("/old.mp4", pattern(48 * 1024), Some("v1"));
+        src.add("/new.mp4", pattern(4 * 1024), Some("v1"));
+
+        let mut cfg = small_cfg();
+        cfg.read_ahead_blocks = 0;
+        cfg.block_size = 1024;
+        cfg.max_bytes = 64 * 1024; // 预算 51.2 KiB
+        cfg.prefetch_max_file_bytes = 1024 * 1024;
+        let cache = ReadCache::new(&dir, cfg, src.clone()).unwrap();
+
+        cache.read("/old.mp4", "e:v1", 48 * 1024, 0, 48 * 1024).unwrap();
+
+        // 保留集里还留着 old（它还是「该留的」）→ 预取应被预算挡住。
+        let stale: HashSet<String> = ["/old.mp4".to_string(), "/new.mp4".to_string()]
+            .into_iter()
+            .collect();
+        cache.set_keep_hint(&stale);
+        cache.prefetch_playlist_file("/new.mp4", 4 * 1024, "queue");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            src.requested_offsets("/new.mp4").len(),
+            0,
+            "old 还在保留集里时，48 KiB 占用应挡住 4 KiB 的新预取"
+        );
+
+        // 保留集刷新：old 播完了，不再保留 → 预算释放，预取应放行。
+        let fresh: HashSet<String> = ["/new.mp4".to_string()].into_iter().collect();
+        cache.set_keep_hint(&fresh);
+        // 清掉投递冷却与去重标记，否则第二次投递会被第 2 道闸挡掉，
+        // 测的就不是预算口径了。
+        cache.playlist_last_fire.lock().remove("/new.mp4");
+        cache.playlist_fired.lock().clear();
+        cache.prefetch_playlist_file("/new.mp4", 4 * 1024, "queue");
+        assert!(
+            wait_for(|| src.requested_offsets("/new.mp4").len() > 0, 3000),
+            "保留集刷新后 old 变成垃圾，不该再占预算"
         );
         cache.clear();
     }

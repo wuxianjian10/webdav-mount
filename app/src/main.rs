@@ -118,16 +118,39 @@ fn main() {
         //
         // **只有真的拿到点播状态才会走到这里**（见 `playlist::spawn`），
         // 所以点播软件没启动时绝不会误删。
-        |keep| {
-            let st = webdav_mount::ui::state::state();
-            let s = &st.cfg.settings;
-            if !s.playlist_prune_finished {
-                return;
-            }
-            let idle = std::time::Duration::from_secs(s.playlist_prune_idle_secs.clamp(60, 86_400));
-            let caches = webdav_mount::mount::MountManager::global().caches();
-            for c in &caches {
-                c.prune_finished(&keep, idle);
+        {
+            // 清理要扫索引 + stat 磁盘，按 60 秒节流；
+            // 保留集则**每轮都要刷新**（5 秒一次）——预算闸靠它区分
+            // 「该留的」和「垃圾」，用旧保留集会把刚播完的那一集
+            // 继续算进占用，等于没修。
+            let last_prune = std::sync::Mutex::new(None::<std::time::Instant>);
+            move |keep: std::collections::HashSet<String>| {
+                let caches = webdav_mount::mount::MountManager::global().caches();
+                for c in &caches {
+                    c.set_keep_hint(&keep);
+                }
+
+                let st = webdav_mount::ui::state::state();
+                let s = &st.cfg.settings;
+                if !s.playlist_prune_finished {
+                    return;
+                }
+                let mut last = last_prune.lock().unwrap_or_else(|e| e.into_inner());
+                let due = match *last {
+                    None => true,
+                    Some(t) => t.elapsed() >= webdav_mount::playlist::PRUNE_MIN_INTERVAL,
+                };
+                if !due {
+                    return;
+                }
+                *last = Some(std::time::Instant::now());
+                drop(last);
+
+                let idle =
+                    std::time::Duration::from_secs(s.playlist_prune_idle_secs.clamp(10, 86_400));
+                for c in &caches {
+                    c.prune_finished(&keep, idle);
+                }
             }
         },
     );

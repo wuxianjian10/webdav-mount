@@ -273,7 +273,11 @@ const MAX_TOTAL_TARGETS: usize = 16;
 /// 轮询是每 5 秒一次，但清理要扫一遍索引并 stat 磁盘上的块文件，
 /// 每 5 秒做一次纯属浪费；一分钟一次足够——播完的视频晚一分钟回收
 /// 没有任何可感知的影响。
-const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+///
+/// **保留集本身每轮都会刷新**（见 [`spawn`] 的 `on_keep`），
+/// 那个操作只是覆盖一个 `HashSet`；节流的只是真正动磁盘的清理。
+/// 预取被预算拒绝时还会**立刻**清一次，不受这个间隔限制。
+pub const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 预测接下来要播的条目。
 ///
@@ -752,9 +756,6 @@ pub fn spawn<F, G, H, K>(
             let mut snapshot_path: Option<String> = None;
             let mut snapshot_probe_done = false;
             let mut snapshot_logged = false;
-            // 上一次把保留集交给缓存做清理的时间。`None` 表示还没做过——
-            // **第一次拿到状态就要立刻清一次**，把上个版本滞留的存量收掉。
-            let mut last_prune: Option<std::time::Instant> = None;
 
             loop {
                 if is_stopped() {
@@ -876,16 +877,14 @@ pub fn spawn<F, G, H, K>(
                         // 点播状态才会走到这一行**。点播软件没启动、接口超时、
                         // JSON 变了——这些分支一次都不会调 `on_keep`，
                         // 于是「拿不到状态时绝不动缓存」这条底线自动成立。
-                        let due = match last_prune {
-                            None => true,
-                            Some(t) => t.elapsed() >= PRUNE_MIN_INTERVAL,
-                        };
-                        if due {
-                            let keep = keep_paths(&state, &targets);
-                            if !keep.is_empty() {
-                                on_keep(keep);
-                            }
-                            last_prune = Some(std::time::Instant::now());
+                        //
+                        // **每轮都调**：接收方要靠保留集区分「该留的」和「垃圾」，
+                        // 60 秒不刷新就会拿旧保留集判断——刚播完的那一集
+                        // 会被继续当成「该留的」算进预取预算。
+                        // 真正的磁盘清理由接收方自己节流（扫索引 + stat 很贵）。
+                        let keep = keep_paths(&state, &targets);
+                        if !keep.is_empty() {
+                            on_keep(keep);
                         }
 
                         for t in targets {

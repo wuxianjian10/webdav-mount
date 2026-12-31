@@ -293,7 +293,16 @@ pub struct AppSettings {
     /// 判定「已播完」的空闲时间（秒）。
     ///
     /// 一个文件这么久没被读过、且不在保留集里，才会被删。
-    /// 留这个窗口是因为播放器可能还开着句柄、或用户要往回拖进度条。
+    ///
+    /// ## 为什么是 60 秒而不是 15 分钟
+    ///
+    /// 原来的 900 秒让播完的视频躺 15 分钟才删，这 15 分钟里它一直占着
+    /// 预取预算——实测（2026-12-30）E196 因此被连续跳过 33 次、
+    /// 停摆 1 小时 4 分钟。点播软件切集后旧文件就不再被读了，
+    /// 60 秒足够覆盖「播放器还没关句柄 / 用户刚拖回去」的情况。
+    ///
+    /// 另有兜底，不依赖这个值：预取被预算拒绝时会**立刻**清一次
+    /// （见 `ReadCache::prefetch_playlist_file`）。
     #[serde(default = "default_playlist_prune_idle_secs")]
     pub playlist_prune_idle_secs: u64,
 }
@@ -391,7 +400,7 @@ fn default_playlist_ahead() -> u32 {
     2
 }
 fn default_playlist_prune_idle_secs() -> u64 {
-    900
+    60
 }
 
 impl Default for CacheConfig {
